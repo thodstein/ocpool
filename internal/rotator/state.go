@@ -76,6 +76,11 @@ func ClassifyFailure(f FailureInfo) FailureKind {
 		}
 		return KindRateLimit
 	case f.Status == http.StatusPaymentRequired:
+		// 402 FREE_LIMIT (например, «Free limit reached…» у Pollinations) — короткий
+		// лимит частоты, а не исчерпанная квота: rate limit с коротким backoff.
+		if strings.Contains(body, "free_limit") || strings.Contains(body, "free limit reached") {
+			return KindRateLimit
+		}
 		return KindQuota
 	case f.Status == http.StatusUnauthorized:
 		return KindInvalidAuth

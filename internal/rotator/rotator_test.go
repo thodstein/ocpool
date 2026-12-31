@@ -427,6 +427,18 @@ func TestUsageLimit429BodyWithoutHeaderDoesNotLearnRPM(t *testing.T) {
 	}
 }
 
+// 402 FREE_LIMIT (Pollinations и подобные) — короткий лимит частоты, не квота.
+func TestFreeLimit402ClassifiedAsRateLimit(t *testing.T) {
+	body := []byte(`{"status":402,"success":false,"error":{"code":"FREE_LIMIT","message":"Free limit reached: 1 reply every 45 seconds per network. Retry after 18s, or get unlimited replies with a Pollinations API key"}}`)
+	if kind := ClassifyFailure(FailureInfo{Status: 402, Body: body}); kind != KindRateLimit {
+		t.Fatalf("kind=%s, ожидался rate_limit", kind)
+	}
+	// Обычная 402-квота остаётся квотой.
+	if kind := ClassifyFailure(FailureInfo{Status: 402, Body: []byte(`{"error":{"message":"insufficient_quota"}}`)}); kind != KindQuota {
+		t.Fatalf("обычный 402 классифицирован как %s", kind)
+	}
+}
+
 // 429 «inference service is overloaded» — перегрузка сервиса, а не лимит ключа:
 // KindTransient (короткая пауза), RPM не обучается.
 func TestOverloaded429ClassifiedAsTransient(t *testing.T) {

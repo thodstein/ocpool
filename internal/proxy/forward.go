@@ -133,6 +133,13 @@ func (h *Handler) proxyRequest(w http.ResponseWriter, r *http.Request, poolID, s
 	}
 	meta.rawSession = rawSession
 
+	// Пул-маршрутизатор: у пула есть источники (pool_sources) — обслуживаем
+	// запросы через них с автоматическим переключением между источниками.
+	if sources, serr := h.store.ListSources(ctx, pool.ID); serr == nil && len(sources) > 0 {
+		h.handleRouter(w, r, pool, meta, bodyBytes, bb != nil && !bb.passThrough, sources)
+		return
+	}
+
 	// WebSocket для /responses.
 	if meta.kind == epResponses && isWebSocketUpgrade(r) {
 		h.serveResponsesWS(w, r, pool, meta, bodyBytes)

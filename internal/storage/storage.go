@@ -280,5 +280,27 @@ func schemaStatements() []string {
     last_updated_at DATETIME,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 )`,
+		`CREATE TABLE IF NOT EXISTS pool_sources (
+    id TEXT PRIMARY KEY,
+    pool_id TEXT NOT NULL REFERENCES pools(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    api_key_enc BLOB,
+    api_key_mask TEXT NOT NULL DEFAULT '',
+    proxy_id TEXT REFERENCES proxies(id) ON DELETE SET NULL,
+    model_map TEXT NOT NULL DEFAULT '{}',
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL DEFAULT 'ACTIVE',
+    cooldown_until DATETIME,
+    last_error TEXT,
+    last_http_status INTEGER,
+    total_requests INTEGER NOT NULL DEFAULT 0,
+    success_requests INTEGER NOT NULL DEFAULT 0,
+    failed_requests INTEGER NOT NULL DEFAULT 0,
+    last_used_at DATETIME,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_sources_pool ON pool_sources(pool_id, priority)`,
 	}
 }

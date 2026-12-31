@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"time"
 
 	"ocpool/internal/config"
@@ -346,7 +347,26 @@ func (s *Server) opencodeRollback(w http.ResponseWriter, r *http.Request) {
 }
 
 // fetchPoolModels получает модели пула через первый активный ключ (best-effort).
+// Для пула-маршрутизатора (есть источники) возвращает объединение карт моделей источников.
 func (s *Server) fetchPoolModels(ctx context.Context, pool *storage.Pool) ([]opencode.ModelInfo, error) {
+	if srcs, serr := s.deps.Store.ListSources(ctx, pool.ID); serr == nil && len(srcs) > 0 {
+		seen := map[string]bool{}
+		var out []opencode.ModelInfo
+		for _, src := range srcs {
+			if !src.Enabled || src.State == storage.StateInvalid || src.State == storage.StateDisabled {
+				continue
+			}
+			for clientModel := range src.ModelMap {
+				if seen[clientModel] {
+					continue
+				}
+				seen[clientModel] = true
+				out = append(out, opencode.ModelInfo{ID: clientModel, Name: clientModel})
+			}
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+		return out, nil
+	}
 	accs, err := s.deps.Store.ListAccounts(ctx, pool.ID)
 	if err != nil || len(accs) == 0 {
 		return nil, fmt.Errorf("нет ключей")

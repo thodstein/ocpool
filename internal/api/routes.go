@@ -19,6 +19,13 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE "+p+"/pools/{id}", s.deletePool)
 	mux.HandleFunc("POST "+p+"/pools/{id}/default", s.setDefaultPool)
 
+	// Источники пула-маршрутизатора (мульти-роутер с автоматическим переключением).
+	mux.HandleFunc("GET "+p+"/pools/{id}/sources", s.listSources)
+	mux.HandleFunc("POST "+p+"/pools/{id}/sources", s.createSource)
+	mux.HandleFunc("PUT "+p+"/sources/{id}", s.updateSource)
+	mux.HandleFunc("DELETE "+p+"/sources/{id}", s.deleteSource)
+	mux.HandleFunc("POST "+p+"/sources/{id}/reset", s.resetSource)
+
 	// Аккаунты.
 	mux.HandleFunc("GET "+p+"/accounts", s.listAccounts)
 	mux.HandleFunc("POST "+p+"/accounts", s.createAccount)

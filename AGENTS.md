@@ -87,6 +87,13 @@ OCPool — автономная локальная утилита для Windows
   `GET /models` фильтрует до бесплатных моделей (fail-closed). 400 «trains on request data» — ключевой
   блок (`rotator.ClassifyBadRequest` → `KindFreeTierBlock`, failover на другой ключ); прочие 400 —
   `KindClient` без штрафа ключу. Отключённый пул (`enabled=false`) не обслуживает запросы (`ErrPoolDisabled`).
+- **Пул-маршрутизатор** (`pool_sources`, таблица создаётся миграцией): пул с ≥1 источником обслуживается
+  `proxy/router.go` — `/models` = объединение `model_map` активных источников; `POST /chat/completions`,
+  `/responses`, `/messages` маршрутизируются по модели (priority ASC), модель переписывается под источник,
+  при отказе (429/401/403/402/5xx/сеть/ошибка первого SSE-чанка) источник получает cooldown
+  (`DecideCooldown`) и запрос прозрачно уходит на следующий; `401` → `INVALID` до ручного reset.
+  Ключи источников шифруются, в API только маска. WebSocket `/responses` и `/responses/{id}` в router-режиме
+  не поддерживаются (501/404). API: `/api/v1/pools/{id}/sources`, `/api/v1/sources/{id}`, `…/reset`.
 - **Патчинг OpenCode**: `tidwall/sjson` по сырому JSONC (комментарии сохраняются), BOM снимается,
   бэкап `*.ocpool.bak.<YYYYMMDD-HHMMSS>` (≤5), атомарная запись tmp → Sync → Rename, затем
   обязательная проверка `verifyNonDestructive`.

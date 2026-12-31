@@ -153,8 +153,9 @@ func TestAsyncRecorderUnder100Goroutines(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Ждём флашер (батч 50 или 500мс) с запасом.
-	deadline := time.Now().Add(10 * time.Second)
+	// Ждём флашер (батч 50 или 500мс) с запасом: под -race и нагрузкой один
+	// батч может занимать сотни миллисекунд, 2000 записей — до десятков секунд.
+	deadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(deadline) {
 		logs, n, err := st.ListLogs(ctx, LogFilter{PoolID: "go", Limit: 1})
 		if err == nil && n == int64(total) && len(logs) >= 0 {

@@ -73,6 +73,26 @@ func killProcessTree(pid int) {
 	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
 }
 
+// killStaleBridge завершает осиротевший Chrome моста, если PID из pid-файла
+// всё ещё принадлежит chrome.exe (защита от переиспользования PID).
+func killStaleBridge(pidFile string) {
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	out, oerr := exec.Command("tasklist", "/FI", "PID eq "+strconv.Itoa(pid), "/FO", "CSV", "/NH").Output()
+	if oerr != nil {
+		return
+	}
+	if strings.Contains(strings.ToLower(string(out)), "chrome.exe") {
+		killProcessTree(pid)
+	}
+}
+
 // minimizeProcessWindows сворачивает окна процесса (наш отдельный Chrome),
 // чтобы мост не мешал пользователю. Best-effort.
 func minimizeProcessWindows(pid int) {

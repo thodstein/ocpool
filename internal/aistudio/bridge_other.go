@@ -40,5 +40,8 @@ func killProcessTree(pid int) {
 	}
 }
 
+// killStaleBridge — вне Windows не требуется (Chrome моста живёт в группе процессов).
+func killStaleBridge(string) {}
+
 // minimizeProcessWindows — no-op вне Windows.
 func minimizeProcessWindows(int) {}

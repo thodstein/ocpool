@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -173,11 +174,17 @@ func (b *Bridge) stopLocked() {
 	if b.cmd != nil && b.cmd.Process != nil {
 		killProcessTree(b.cmd.Process.Pid)
 		b.cmd = nil
+		_ = os.Remove(b.pidFile())
 	}
 	b.running.Store(false)
 	b.loggedIn.Store(false)
 	b.appliedCookie = ""
 	b.appliedModel = ""
+}
+
+// pidFile — файл с PID браузера моста (для очистки осиротевшего Chrome).
+func (b *Bridge) pidFile() string {
+	return filepath.Join(filepath.Dir(b.userDir), "aistudio-bridge.pid")
 }
 
 // EnsureRunning поднимает браузер (если нужно), задаёт cookies и открывает
@@ -216,8 +223,12 @@ func (b *Bridge) ensureReadyLocked(ctx context.Context, cookie string) error {
 
 // ensureConnLocked поднимает Chrome и CDP-соединение, если их ещё нет.
 func (b *Bridge) ensureConnLocked(ctx context.Context) error {
-	if b.conn != nil && b.cmd != nil && b.cmd.Process != nil {
+	if b.conn != nil && b.cmd != nil && b.cmd.Process != nil && b.running.Load() {
 		return nil
+	}
+	if b.conn != nil || b.cmd != nil {
+		// Соединение/процесс умерли — перезапускаем чисто.
+		b.stopLocked()
 	}
 	if b.chromePath == "" {
 		b.chromePath = FindChrome()
@@ -232,6 +243,8 @@ func (b *Bridge) ensureConnLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Подчистим Chrome моста, оставшийся от прошлого запуска OCPool (жёсткое завершение).
+	killStaleBridge(b.pidFile())
 	args := []string{
 		"--remote-debugging-port=" + strconv.Itoa(port),
 		"--user-data-dir=" + b.userDir,
@@ -249,6 +262,7 @@ func (b *Bridge) ensureConnLocked(ctx context.Context) error {
 	}
 	b.cmd = cmd
 	b.port = port
+	_ = os.WriteFile(b.pidFile(), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
 
 	base := "http://127.0.0.1:" + strconv.Itoa(port)
 	if err := waitHTTP(ctx, base+"/json/version", 25*time.Second); err != nil {
@@ -268,6 +282,7 @@ func (b *Bridge) ensureConnLocked(ctx context.Context) error {
 		return fmt.Errorf("CDP websocket: %w", derr)
 	}
 	b.conn = conn
+	conn.SetReadLimit(32 << 20)
 	b.rpcMu.Lock()
 	b.pending = make(map[int64]chan rpcReply)
 	b.rpcMu.Unlock()
@@ -612,6 +627,13 @@ func (b *Bridge) readLoop(conn *websocket.Conn) {
 		_, data, err := conn.Read(context.Background())
 		if err != nil {
 			b.running.Store(false)
+			if b.conn == conn {
+				if st := websocket.CloseStatus(err); st != -1 {
+					b.setErr(fmt.Errorf("CDP-соединение закрыто: %v", st))
+				} else {
+					b.setErr(fmt.Errorf("CDP-соединение разорвано: %w", err))
+				}
+			}
 			return
 		}
 		var env rpcEnvelope

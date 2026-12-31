@@ -500,7 +500,7 @@
               <span x-show="gstudio.status && gstudio.status.bridge && gstudio.status.bridge.running"
                 x-text="gstudio.status.bridge.logged_in ? ' · ' + t('gstudio_logged_in') : ' · ' + t('gstudio_no_login')"></span></div>
             <div><span class="muted" x-text="t('gstudio_source') + ': '"></span>
-              <span x-text="gstudio.status && gstudio.status.source_id ? (gstudio.status.source_models + ' ' + t('gstudio_models').toLowerCase()) : '—'"></span></div>
+              <span x-text="gstudio.status && gstudio.status.source_id ? gstudio.status.source_models : '—'"></span></div>
           </div>
           <div x-show="gstudio.status && gstudio.status.bridge && gstudio.status.bridge.error" class="text-[11px] muted" x-text="gstudio.status && gstudio.status.bridge ? gstudio.status.bridge.error : ''"></div>
           <div>

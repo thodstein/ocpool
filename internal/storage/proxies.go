@@ -46,6 +46,9 @@ func (s *Store) scanProxy(sc interface {
 	p.SubscriptionID = ptrString(subID)
 	p.LastCheckedAt = ptrTime(lastChecked)
 	p.CreatedAt = created.UTC()
+	// Сохраняем исходный blob: UpdateProxy перезаписывает uri_enc и без него
+	// падает NOT NULL constraint failed.
+	p.URIEnc = uriEnc
 	if s.cipher != nil && len(uriEnc) > 0 {
 		if plain, derr := s.cipher.Decrypt(uriEnc); derr == nil {
 			p.URI = string(plain)

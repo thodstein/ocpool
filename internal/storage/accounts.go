@@ -47,6 +47,9 @@ func (s *Store) scanAccount(sc interface {
 		a.LastHTTPStatus = &v
 	}
 	a.CreatedAt = createdAt.UTC()
+	// Сохраняем исходный blob: UpdateAccount перезаписывает api_key_enc и без него
+	// падает NOT NULL constraint failed.
+	a.APIKeyEnc = keyEnc
 	if s.cipher != nil && len(keyEnc) > 0 {
 		if plain, derr := s.cipher.Decrypt(keyEnc); derr == nil {
 			a.APIKey = string(plain)

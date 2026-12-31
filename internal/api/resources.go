@@ -389,7 +389,7 @@ func (s *Server) bulkProxies(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) testAllProxies(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 180*time.Second)
 	defer cancel()
 	proxies, err := s.deps.Store.ListProxies(ctx)
 	if err != nil {
@@ -407,7 +407,7 @@ func (s *Server) testAllProxies(w http.ResponseWriter, r *http.Request) {
 		DuplicateOf string `json:"duplicate_of,omitempty"`
 	}
 	results := make([]result, len(proxies))
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, 16)
 	var wg sync.WaitGroup
 	for i, p := range proxies {
 		wg.Add(1)
@@ -425,14 +425,22 @@ func (s *Server) testAllProxies(w http.ResponseWriter, r *http.Request) {
 					proxyURL = fmt.Sprintf("http://127.0.0.1:%d", *p.LocalPort)
 				}
 			}
+			if proxyURL == "" && p.Protocol != "direct" {
+				res.Error = "не выделен local_port (sing-box не пересобран?)"
+				results[i] = res
+				return
+			}
 			tp, err := s.deps.Net.Get(netstack.TransportConfig{Key: "ipcheck-" + p.ID, ProxyURL: proxyURL})
 			if err != nil {
 				res.Error = err.Error()
 				results[i] = res
 				return
 			}
+			// Короткий таймаут на прокси, чтобы мёртвые узлы не тормозили test-all.
+			pctx, pcancel := context.WithTimeout(ctx, 12*time.Second)
 			start := time.Now()
-			info, err := netstack.CheckIP(ctx, tp)
+			info, err := netstack.CheckIP(pctx, tp)
+			pcancel()
 			res.LatencyMS = time.Since(start).Milliseconds()
 			if err != nil {
 				res.Error = err.Error()

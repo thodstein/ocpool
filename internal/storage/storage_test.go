@@ -231,6 +231,60 @@ func TestRecorderFlushesAndCounts(t *testing.T) {
 	}
 }
 
+func TestUpdateProxyAndAccountPreserveSecrets(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	seedPool(t, st, "go")
+
+	// UpdateProxy обязан сохранять uri_enc (иначе NOT NULL constraint failed).
+	p, err := st.CreateProxy(ctx, ProxyInput{Name: "p1", URI: "socks5://user:pass@1.2.3.4:1080"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := 20801
+	up, err := st.UpdateProxy(ctx, p.ID, UpdateProxyInput{LocalPort: &port})
+	if err != nil {
+		t.Fatalf("UpdateProxy: %v", err)
+	}
+	if up.LocalPort == nil || *up.LocalPort != 20801 {
+		t.Fatalf("local_port не сохранён: %+v", up.LocalPort)
+	}
+	if up.URI != "socks5://user:pass@1.2.3.4:1080" {
+		t.Fatalf("uri_enc повреждён: %q", up.URI)
+	}
+	// Обновление имени без URI тоже не должно ломать blob.
+	name := "p1-renamed"
+	up2, err := st.UpdateProxy(ctx, p.ID, UpdateProxyInput{Name: &name})
+	if err != nil {
+		t.Fatalf("UpdateProxy(name): %v", err)
+	}
+	if up2.Name != "p1-renamed" || up2.URI == "" || up2.LocalPort == nil {
+		t.Fatalf("UpdateProxy(name) потерял поля: %+v", up2)
+	}
+
+	// UpdateAccount обязан сохранять api_key_enc при смене только состояния/метки.
+	acc, err := st.CreateAccount(ctx, AccountInput{PoolID: "go", Label: "l1", APIKey: "sk-secret-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draining := StateDraining
+	ua, err := st.UpdateAccount(ctx, acc.ID, UpdateAccountInput{State: &draining})
+	if err != nil {
+		t.Fatalf("UpdateAccount(state): %v", err)
+	}
+	if ua.State != StateDraining || ua.APIKey != "sk-secret-key" {
+		t.Fatalf("UpdateAccount потерял ключ/состояние: state=%s keyEmpty=%v", ua.State, ua.APIKey == "")
+	}
+	label := "l1-renamed"
+	ua2, err := st.UpdateAccount(ctx, acc.ID, UpdateAccountInput{Label: &label})
+	if err != nil {
+		t.Fatalf("UpdateAccount(label): %v", err)
+	}
+	if ua2.Label != "l1-renamed" || ua2.APIKey != "sk-secret-key" {
+		t.Fatalf("UpdateAccount(label) потерял ключ: %q", ua2.APIKey)
+	}
+}
+
 func TestBulkAccountsAndProxies(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()

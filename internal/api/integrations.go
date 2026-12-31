@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"ocpool/internal/opencode"
@@ -164,11 +165,9 @@ func (s *Server) rebuildSingboxConfig(ctx context.Context) error {
 		return err
 	}
 	var nodes []*singbox.Node
-	type portUpdate struct {
-		id   string
-		port int
-	}
-	var updates []portUpdate
+	// nodeProxyIDs[i] — ID прокси, которому соответствует nodes[i] (параллельный массив,
+	// чтобы не сбивать сопоставление при пропуске нераспарсенных URI).
+	var nodeProxyIDs []string
 
 	for _, p := range proxies {
 		if !isSidecarProtocol(p.Protocol) {
@@ -176,14 +175,14 @@ func (s *Server) rebuildSingboxConfig(ctx context.Context) error {
 		}
 		node, perr := singbox.ParseURI(p.URI)
 		if perr != nil {
-			// Битая ссылка не должна валить весь конфиг — пропускаем с ошибкой в статусе.
+			// Битая ссылка не должна валить весь конфиг — пропускаем.
 			continue
 		}
 		if p.LocalPort != nil && *p.LocalPort > 0 {
 			node.LocalPort = *p.LocalPort
 		}
 		nodes = append(nodes, node)
-		_ = updates
+		nodeProxyIDs = append(nodeProxyIDs, p.ID)
 	}
 
 	if len(nodes) == 0 {
@@ -192,17 +191,14 @@ func (s *Server) rebuildSingboxConfig(ctx context.Context) error {
 	if err := s.deps.Singbox.ApplyNodes(ctx, nodes); err != nil {
 		return err
 	}
-	// ApplyNodes выделил порты нодам — сопоставляем обратно по порядку и URI.
-	idx := 0
-	for _, p := range proxies {
-		if !isSidecarProtocol(p.Protocol) || idx >= len(nodes) {
+	// ApplyNodes выделил порты нодам — сохраняем их в БД для каждого прокси.
+	for i, n := range nodes {
+		if i >= len(nodeProxyIDs) || n.LocalPort <= 0 {
 			continue
 		}
-		n := nodes[idx]
-		idx++
-		if n.LocalPort > 0 && (p.LocalPort == nil || *p.LocalPort != n.LocalPort) {
-			port := n.LocalPort
-			_, _ = s.deps.Store.UpdateProxy(ctx, p.ID, storage.UpdateProxyInput{LocalPort: &port})
+		port := n.LocalPort
+		if _, uerr := s.deps.Store.UpdateProxy(ctx, nodeProxyIDs[i], storage.UpdateProxyInput{LocalPort: &port}); uerr != nil {
+			s.log.Warn("persist proxy local_port", "proxy", nodeProxyIDs[i], "err", uerr)
 		}
 	}
 	return nil
@@ -367,7 +363,24 @@ func (s *Server) fetchPoolModels(ctx context.Context, pool *storage.Pool) ([]ope
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	return opencode.FetchUpstreamModels(cctx, pool.UpstreamBaseURL, key, nil)
+	models, err := opencode.FetchUpstreamModels(cctx, pool.UpstreamBaseURL, key, nil)
+	if err != nil {
+		return nil, err
+	}
+	// Фри-пул zen: в провайдера OpenCode отдаём ТОЛЬКО бесплатные модели (-free),
+	// чтобы не подсовывать платные модели Zen в «OpenCode Free Pool».
+	if pool.ID == "zen" {
+		free := make([]opencode.ModelInfo, 0, len(models))
+		for _, m := range models {
+			if strings.HasSuffix(m.ID, "-free") {
+				free = append(free, m)
+			}
+		}
+		if len(free) > 0 {
+			return free, nil
+		}
+	}
+	return models, nil
 }
 
 // publicBaseURL возвращает внешний базовый URL локального сервиса.

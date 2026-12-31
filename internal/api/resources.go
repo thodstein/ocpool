@@ -23,6 +23,9 @@ func (s *Server) listPools(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err.Error())
 		return
 	}
+	if pools == nil {
+		pools = []*storage.Pool{}
+	}
 	writeJSON(w, 200, pools)
 }
 
@@ -111,6 +114,9 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return
+	}
+	if accs == nil {
+		accs = []*storage.Account{}
 	}
 	rt := s.deps.Engine.RuntimeSnapshot()
 	for _, a := range accs {
@@ -317,6 +323,9 @@ func (s *Server) listProxies(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return
+	}
+	if ps == nil {
+		ps = []*storage.ProxyNode{}
 	}
 	writeJSON(w, 200, ps)
 }

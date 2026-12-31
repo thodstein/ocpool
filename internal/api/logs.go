@@ -25,6 +25,9 @@ func (s *Server) listLogs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err.Error())
 		return
 	}
+	if logs == nil {
+		logs = []*storage.RequestLog{}
+	}
 	writeJSON(w, 200, map[string]any{"items": logs, "total": total})
 }
 

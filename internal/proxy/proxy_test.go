@@ -289,6 +289,9 @@ func TestFailoverOn429PreStream(t *testing.T) {
 	if st := env.accountState(env.accounts[0].ID); st != storage.StateCooldownRate {
 		t.Fatalf("первый ключ должен уйти в COOLDOWN_RATE_LIMIT, получено %s", st)
 	}
+	if env.engine.Metrics().FailoverRescues.Load() == 0 {
+		t.Fatal("failover-спасение должно увеличивать счётчик FailoverRescues")
+	}
 }
 
 // 403 FreeTierError не помечает ключ INVALID.

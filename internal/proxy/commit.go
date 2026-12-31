@@ -75,6 +75,10 @@ func (h *Handler) commitLive(w http.ResponseWriter, r *http.Request, meta reques
 		h.engine.ReportFailure(context.Background(), sel.Account.ID, rotator.FailureInfo{IdleTimeout: true})
 	} else if !sr.clientCanceled && live.resp.StatusCode < 500 {
 		h.engine.ReportSuccess(r.Context(), sel.Account.ID, ttfbMS, sr.promptTokens, sr.completionTokens)
+		// Failover-спасение: запрос успешно обслужен после неудачных попыток на других ключах.
+		if retries > 0 {
+			h.engine.Metrics().FailoverRescues.Add(1)
+		}
 	}
 
 	h.recordRequest(meta, sel, live, live.resp.StatusCode, retries, hedged, started, nil, &sr, sr.idleTimedOut, sr.clientCanceled)

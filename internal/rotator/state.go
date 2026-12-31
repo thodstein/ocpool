@@ -40,11 +40,14 @@ var (
 	markersFreeUsage = []string{"FreeUsageLimitError", "free_usage_limit"}
 	// markersUsageQuota — 429 оконной квоты (free/Go usage limit): это не RPM-сигнал.
 	markersUsageQuota = []string{"FreeUsageLimitError", "GoUsageLimitError", "BudgetLimitError", "usage limit reached"}
-	markersRate       = []string{"rate_limit_error", "rate_limit_exceeded", "RateLimitError", "too_many_requests", "requests per minute"}
-	markersQuota      = []string{"insufficient_quota", "daily_limit_exceeded", "quota_exceeded", "billing_hard_limit", "out of credits"}
-	markersInvalid    = []string{"invalid_api_key", "invalid_authentication", "unauthorized", "account_suspended", "invalid token", "authentication_error"}
-	markersWAF        = []string{"cloudflare", "cf-mitigated", "attention required", "just a moment", "challenge"}
-	markersSSEError   = []string{`"type":"error"`, `"type": "error"`, "FreeUsageLimitError", "rate_limit_error", "insufficient_quota", "overloaded_error"}
+	// markersOverload — 429 от перегрузки inference-сервиса (не лимит ключа):
+	// короткая transient-пауза и failover вместо RPM-штрафа.
+	markersOverload = []string{"inference service is overloaded", "service is overloaded", "overloaded_error", "server is overloaded"}
+	markersRate     = []string{"rate_limit_error", "rate_limit_exceeded", "RateLimitError", "too_many_requests", "requests per minute"}
+	markersQuota    = []string{"insufficient_quota", "daily_limit_exceeded", "quota_exceeded", "billing_hard_limit", "out of credits"}
+	markersInvalid  = []string{"invalid_api_key", "invalid_authentication", "unauthorized", "account_suspended", "invalid token", "authentication_error"}
+	markersWAF      = []string{"cloudflare", "cf-mitigated", "attention required", "just a moment", "challenge"}
+	markersSSEError = []string{`"type":"error"`, `"type": "error"`, "FreeUsageLimitError", "rate_limit_error", "insufficient_quota", "overloaded_error"}
 )
 
 // ClassifyFailure определяет тип отказа по статусу, заголовкам и телу.
@@ -66,6 +69,11 @@ func ClassifyFailure(f FailureInfo) FailureKind {
 	case f.Network || f.IdleTimeout:
 		return KindTransient
 	case f.Status == http.StatusTooManyRequests:
+		// 429 «сервис перегружен» — инфраструктурная перегрузка, а не лимит ключа:
+		// короткая transient-пауза (без автообучения RPM).
+		if containsAny(body, markersOverload) {
+			return KindTransient
+		}
 		return KindRateLimit
 	case f.Status == http.StatusPaymentRequired:
 		return KindQuota

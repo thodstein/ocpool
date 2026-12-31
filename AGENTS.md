@@ -76,7 +76,8 @@ OCPool — автономная локальная утилита для Windows
 - **RPM**: `EffectiveRPMLimit` = индивидуальный `rpm_soft_limit` → `pool.rpm_soft_limit_default` →
   `learned_rpm_limit`. При достижении окна — `SOFT_RPM_PAUSED` до освобождения слота; при коротком
   429 — автообучение `learned = K - 1` (оконные квоты с `Retry-After` > 60 с и маркерами
-  `FreeUsageLimitError`/`GoUsageLimitError` RPM не обучают). «Сбросить cooldown» очищает и `learned_rpm_limit`.
+  `FreeUsageLimitError`/`GoUsageLimitError` RPM не обучают; 429 «inference service is overloaded» —
+  `KindTransient`). «Сбросить cooldown» очищает и `learned_rpm_limit` (сначала в памяти движка).
 - **Фри-пул `zen`** (`free_only = 1`, пул по умолчанию, `strict_round_robin`): upstream
   `https://opencode.ai/inference/go/openai/v1` (прежний `https://opencode.ai/zen/v1` с API-ключами
   отвечает 429 `FreeUsageLimitError`; `storage.MigrateZenPool` переводит legacy-пул при старте и после

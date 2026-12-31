@@ -427,6 +427,35 @@ func TestUsageLimit429BodyWithoutHeaderDoesNotLearnRPM(t *testing.T) {
 	}
 }
 
+// 429 «inference service is overloaded» — перегрузка сервиса, а не лимит ключа:
+// KindTransient (короткая пауза), RPM не обучается.
+func TestOverloaded429ClassifiedAsTransient(t *testing.T) {
+	body := []byte(`{"error":{"type":"server_error","message":"The inference service is overloaded. Please try again later."}}`)
+	h := http.Header{"Retry-After": {"5"}}
+	if kind := ClassifyFailure(FailureInfo{Status: 429, Headers: h, Body: body}); kind != KindTransient {
+		t.Fatalf("kind=%s, ожидался transient", kind)
+	}
+	env := newEnv(t)
+	env.pool(t, "go", storage.StrategyRoundRobin, 0, 5, nil)
+	a := env.account(t, "go", "sk-overload", 1)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		sel := env.selectOrFail(t, "go", fmt.Sprintf("ov-%d", i))
+		env.e.Release(sel.Account.ID)
+	}
+	if kind := env.e.ReportFailure(ctx, a.ID, FailureInfo{Status: 429, Headers: h, Body: body}); kind != KindTransient {
+		t.Fatalf("ReportFailure kind=%s", kind)
+	}
+	env.e.flushDirtyMetrics(ctx)
+	got, _ := env.st.GetAccount(ctx, a.ID)
+	if got.LearnedRPMLimit != 0 {
+		t.Fatalf("learned rpm = %d, перегрузка сервера не должна обучать RPM", got.LearnedRPMLimit)
+	}
+	if got.State != storage.StateCooldownTransient {
+		t.Fatalf("state=%s, ожидался COOLDOWN_TRANSIENT", got.State)
+	}
+}
+
 // 400 «trains on request data» — политика организации, а не ошибка клиента:
 // классифицируется как ключевой блок (failover на другой ключ), а не KindClient.
 func TestPrivacyPolicy400ClassifiedAsKeyBlock(t *testing.T) {

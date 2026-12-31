@@ -136,6 +136,14 @@ func (m *Manager) Status() Status {
 	defer m.mu.Unlock()
 	s := m.status
 	s.Flavor = m.flavor
+	// Актуализируем установленность ядра по наличию бинарника: Status вызывается
+	// и до первого Start/EnsureCore (например, автозапуск при старте приложения).
+	if bp := m.resolveBinaryPathLocked(); bp != "" && fileExists(bp) {
+		s.Installed = true
+		if s.BinaryPath == "" {
+			s.BinaryPath = bp
+		}
+	}
 	if m.run != nil && m.cmd != nil && m.cmd.Process != nil && m.status.Running {
 		s.PID = m.cmd.Process.Pid
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -120,7 +121,9 @@ func TestSessionIsolationAndStability(t *testing.T) {
 	a1 := env.account(t, "go", "sk-a", 1)
 	a2 := env.account(t, "go", "sk-b", 1)
 
-	raw := "ses_018f1234abcd" + "00000000000000000000000000000000"
+	// Валидный на текущий момент 12-hex timestamp-префикс (иначе DeriveSessionID
+	// подставит now, и два вызова в разные миллисекунды дадут разные ID).
+	raw := fmt.Sprintf("ses_%012x%s", time.Now().UnixMilli(), strings.Repeat("0", 32))
 	_ = a2
 
 	sel1 := env.selectOrFail(t, "go", raw)

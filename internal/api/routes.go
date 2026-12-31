@@ -63,6 +63,12 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+p+"/playground/models", s.playgroundModels)
 	mux.HandleFunc("POST "+p+"/playground/chat", s.playgroundChat)
 
+	// Google AI Studio (веб-сессия без API-ключа): подключение cookies и модели.
+	mux.HandleFunc("GET "+p+"/aistudio/status", s.aiStudioStatus)
+	mux.HandleFunc("POST "+p+"/aistudio/connect", s.aiStudioConnect)
+	mux.HandleFunc("POST "+p+"/aistudio/refresh", s.aiStudioRefresh)
+	mux.HandleFunc("POST "+p+"/aistudio/disconnect", s.aiStudioDisconnect)
+
 	// Логи и SSE.
 	mux.HandleFunc("GET "+p+"/logs", s.listLogs)
 	mux.HandleFunc("GET "+p+"/logs/stream", s.streamLogs)

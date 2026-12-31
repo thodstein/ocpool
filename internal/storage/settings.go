@@ -28,6 +28,9 @@ const (
 	SettingFirstRunDone     = "first_run_done"
 	SettingAutoUpdateCore   = "auto_update_core"
 	SettingIPCheckOnStart   = "ip_check_on_start"
+	// Google AI Studio (веб-сессия без API-ключа): cookies шифруются, модели — JSON.
+	SettingAIStudioCookies = "aistudio_cookies_enc"
+	SettingAIStudioModels  = "aistudio_models"
 )
 
 // GetSetting возвращает значение настройки или def, если ключ отсутствует.

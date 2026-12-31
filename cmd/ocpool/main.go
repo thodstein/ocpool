@@ -28,6 +28,7 @@ import (
 
 	"gopkg.in/natefinch/lumberjack.v2"
 
+	"ocpool/internal/aistudio"
 	"ocpool/internal/api"
 	"ocpool/internal/autostart"
 	"ocpool/internal/config"
@@ -81,6 +82,7 @@ type App struct {
 	apiSrv     *api.Server
 	apiHandler http.Handler
 	webHandler http.Handler
+	aiStudio   *aistudio.Service
 
 	updaterSvc *updater.Service
 	lock       *instance.Lock
@@ -201,6 +203,21 @@ func newApp(paths *config.Paths, log *slog.Logger, opts appOptions, lock *instan
 		HedgeDelay:   4 * time.Second,
 	})
 
+	a.aiStudio = aistudio.NewService(aistudio.ServiceConfig{
+		Store:   store,
+		Cipher:  cipher,
+		Log:     log,
+		DataDir: paths.DataDir,
+		PortFn: func() int {
+			v, _ := store.GetSetting(context.Background(), storage.SettingPort, strconv.Itoa(config.DefaultPort))
+			return atoiDefault(v, config.DefaultPort)
+		},
+		TokenFn: func() string {
+			v, _ := store.GetSetting(context.Background(), storage.SettingLocalProxyToken, "")
+			return v
+		},
+	})
+
 	a.updaterSvc = updater.New(version.Version)
 	a.updaterSvc.Repo = updater.DefaultRepo
 	a.updaterSvc.Token = func(ctx context.Context) string {
@@ -220,6 +237,7 @@ func newApp(paths *config.Paths, log *slog.Logger, opts appOptions, lock *instan
 		Hub:               a.hub,
 		Net:               a.net,
 		Singbox:           a.sb,
+		AIStudio:          a.aiStudio,
 		Paths:             paths,
 		Log:               log,
 		Version:           version.Version,
@@ -349,6 +367,7 @@ func (a *App) run() int {
 	mux.Handle("/api/v1/", a.apiHandler)
 	mux.Handle("/v1/", a.proxyH)
 	mux.Handle("/pool/", a.proxyH)
+	mux.Handle("/ai-studio/", a.aiStudio.Handler())
 	mux.Handle("/health", a.proxyH)
 	mux.Handle("/healthz", a.proxyH)
 	mux.Handle("/", a.webHandler)
@@ -373,6 +392,19 @@ func (a *App) run() int {
 
 	// Поднимаем sing-box, если есть sidecar-прокси и установленное ядро.
 	go a.startSingboxIfReady()
+	// Прогреваем браузерный мост AI Studio (если cookies сохранены).
+	go func() {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-time.After(8 * time.Second):
+		}
+		ctx, cancel := context.WithTimeout(a.ctx, 75*time.Second)
+		defer cancel()
+		if err := a.aiStudio.Warm(ctx); err != nil {
+			a.log.Debug("ai studio warm", "err", err)
+		}
+	}()
 	a.background()
 
 	if !a.opts.minimized {
@@ -858,6 +890,9 @@ func (a *App) Shutdown() {
 		}
 		if a.sb != nil {
 			_ = a.sb.Close()
+		}
+		if a.aiStudio != nil {
+			a.aiStudio.Stop()
 		}
 		if a.engine != nil {
 			a.engine.Close()

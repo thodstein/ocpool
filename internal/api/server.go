@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"ocpool/internal/aistudio"
 	"ocpool/internal/config"
 	"ocpool/internal/crypto"
 	"ocpool/internal/events"
@@ -53,6 +54,7 @@ type Deps struct {
 	Hub       *events.Hub
 	Net       *netstack.Manager
 	Singbox   *singbox.Manager
+	AIStudio  *aistudio.Service
 	Paths     *config.Paths
 	Log       *slog.Logger
 	Version   string

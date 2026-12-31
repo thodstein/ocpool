@@ -50,6 +50,20 @@ const I18N = {
     src_reset: "Сбросить cooldown", src_disabled: "выключен", disable: "Выключить",
     sources_hint: "Если у пула есть источники — он работает как мульти-роутер: модели берутся из карт источников, при отказе или лимите запрос автоматически переключается на следующий источник.",
     no_sources: "У этого пула нет источников — это обычный пул ключей.",
+    nav_gstudio: "Google AI Studio",
+    gstudio: "Google AI Studio (без API-ключа)",
+    gstudio_hint: "Модели AI Studio через вашу веб-сессию Google — без API-ключа. OCPool откроет отдельное окно Chrome (ваш профиль не трогается), вставит сохранённые cookies и будет выполнять запросы через Playground AI Studio. Модели попадут в пул router и в OpenCode (opencode-free-pool).",
+    gstudio_step: "Как подключить: откройте aistudio.google.com в Chrome → F12 → вкладка Network → обновите страницу (F5) → фильтр ListModels → клик по запросу → правая кнопка → Copy → Copy as cURL (bash). Вставьте сюда и нажмите «Подключить».",
+    gstudio_input_ph: "Вставьте cURL запроса ListModels (или строку cookie: ...)",
+    gstudio_connect: "Подключить", gstudio_refresh: "Обновить модели", gstudio_disconnect: "Отключить",
+    gstudio_connected: "Cookies сохранены", gstudio_not_connected: "Не подключён",
+    gstudio_cookies: "Cookies", gstudio_models: "Модели", gstudio_bridge: "Браузерный мост",
+    gstudio_bridge_on: "запущен", gstudio_bridge_off: "остановлен",
+    gstudio_logged_in: "вход подтверждён", gstudio_no_login: "вход не подтверждён",
+    gstudio_chrome: "Chrome", gstudio_chrome_found: "найден", gstudio_chrome_missing: "не найден",
+    gstudio_source: "Источник в роутере", gstudio_connect_ok: "AI Studio подключён",
+    gstudio_refreshed: "Модели AI Studio обновлены", gstudio_disconnected: "AI Studio отключён",
+    gstudio_new_models: "новые модели",
     duplicate_ip_warn: "Несколько прокси выходят с одного внешнего IP — это снижает эффективность обхода RPM",
     name: "Имя", protocol: "Протокол", external_ip: "Внешний IP", country: "Страна", latency: "Задержка",
     status: "Статус", port: "Порт", no_proxies: "Прокси не добавлены. Работает прямое подключение (direct).",
@@ -161,6 +175,20 @@ const I18N = {
     src_reset: "Reset cooldown", src_disabled: "disabled", disable: "Disable",
     sources_hint: "A pool with sources works as a multi-router: models come from the source model maps, and requests automatically switch to the next source on failure or limit.",
     no_sources: "This pool has no sources — it is a regular key pool.",
+    nav_gstudio: "Google AI Studio",
+    gstudio: "Google AI Studio (no API key)",
+    gstudio_hint: "AI Studio models via your Google web session — no API key. OCPool opens a separate Chrome window (your profile is not touched), injects the saved cookies and runs requests through the AI Studio Playground. Models appear in the router pool and in OpenCode (opencode-free-pool).",
+    gstudio_step: "How to connect: open aistudio.google.com in Chrome → F12 → Network → reload the page (F5) → filter ListModels → click the request → right click → Copy → Copy as cURL (bash). Paste it here and press Connect.",
+    gstudio_input_ph: "Paste the cURL of the ListModels request (or a cookie: ... header)",
+    gstudio_connect: "Connect", gstudio_refresh: "Refresh models", gstudio_disconnect: "Disconnect",
+    gstudio_connected: "Cookies saved", gstudio_not_connected: "Not connected",
+    gstudio_cookies: "Cookies", gstudio_models: "Models", gstudio_bridge: "Browser bridge",
+    gstudio_bridge_on: "running", gstudio_bridge_off: "stopped",
+    gstudio_logged_in: "signed in", gstudio_no_login: "sign-in not confirmed",
+    gstudio_chrome: "Chrome", gstudio_chrome_found: "found", gstudio_chrome_missing: "not found",
+    gstudio_source: "Router source", gstudio_connect_ok: "AI Studio connected",
+    gstudio_refreshed: "AI Studio models refreshed", gstudio_disconnected: "AI Studio disconnected",
+    gstudio_new_models: "new models",
     duplicate_ip_warn: "Several proxies share the same external IP — this weakens RPM-bypass efficiency",
     name: "Name", protocol: "Protocol", external_ip: "External IP", country: "Country", latency: "Latency",
     status: "Status", port: "Port", no_proxies: "No proxies added. Direct connection is used.",
@@ -253,6 +281,7 @@ function app() {
       { id: "accounts", key: "nav_accounts", nav: "nav_accounts", icon: ICONS.accounts },
       { id: "proxies", key: "nav_proxies", nav: "nav_proxies", icon: ICONS.proxies },
       { id: "sources", key: "nav_sources", nav: "nav_sources", icon: ICONS.proxies },
+      { id: "gstudio", key: "nav_gstudio", nav: "nav_gstudio", icon: ICONS.dashboard },
       { id: "opencode", key: "nav_opencode", nav: "nav_opencode", icon: ICONS.opencode },
       { id: "logs", key: "nav_logs", nav: "nav_logs", icon: ICONS.logs },
       { id: "settings", key: "nav_settings", nav: "nav_settings", icon: ICONS.settings },
@@ -273,6 +302,7 @@ function app() {
     proxyResults: null,
     sources: [],
     sourcesError: "",
+    gstudio: { status: null, input: "", busy: false, error: "", message: "" },
     studio: { models: [], model: "", messages: [], input: "", busy: false, error: "", poolName: "" },
     singbox: { installed: false, running: false, flavor: "official", version: "", last_error: "" },
     singboxFlavor: "official",
@@ -359,6 +389,7 @@ function app() {
         this.loadProxies(),
         this.loadSources(),
         this.loadStudio(),
+        this.loadGStudio(),
         this.loadSingbox(),
       ]);
       this.syncPoolControls();
@@ -564,6 +595,7 @@ function app() {
         else if (section === "accounts") { await Promise.all([this.loadAccounts(), this.loadProxies()]); }
         else if (section === "proxies") { await Promise.all([this.loadProxies(), this.loadSingbox()]); }
         else if (section === "sources") { await this.loadSources(); }
+        else if (section === "gstudio") { await this.loadGStudio(); }
         else if (section === "studio") { await this.loadStudio(); }
         else if (section === "opencode") { if (!this.opencode.detect) await this.detectOpencode(); }
         else if (section === "logs") { await this.loadLogs(true); }
@@ -950,6 +982,72 @@ function app() {
 
     sourceModels(s) {
       return Object.keys((s && s.model_map) || {});
+    },
+
+    // ---------- Google AI Studio (веб-сессия без API-ключа) ----------
+    async loadGStudio() {
+      try {
+        this.gstudio.status = await this.api("/aistudio/status");
+        this.gstudio.error = "";
+      } catch (e) {
+        this.gstudio.error = e.message;
+      }
+    },
+
+    async connectGStudio() {
+      const input = String(this.gstudio.input || "").trim();
+      if (!input || this.gstudio.busy) return;
+      this.gstudio.busy = true;
+      this.gstudio.error = "";
+      this.gstudio.message = "";
+      try {
+        const res = await this.api("/aistudio/connect", { method: "POST", body: { input } });
+        this.gstudio.status = res && res.status;
+        this.gstudio.input = "";
+        this.gstudio.message = this.t("gstudio_connect_ok") + (res && res.opencode_message ? " · " + res.opencode_message : "");
+        this.toast(this.t("gstudio_connect_ok"), "ok");
+        await this.loadSources();
+      } catch (e) {
+        this.gstudio.error = e.message;
+      } finally {
+        this.gstudio.busy = false;
+      }
+    },
+
+    async refreshGStudio() {
+      if (this.gstudio.busy) return;
+      this.gstudio.busy = true;
+      this.gstudio.error = "";
+      this.gstudio.message = "";
+      try {
+        const res = await this.api("/aistudio/refresh", { method: "POST", body: {} });
+        this.gstudio.status = res && res.status;
+        this.gstudio.message = this.t("gstudio_refreshed") + (res && res.opencode_message ? " · " + res.opencode_message : "");
+        this.toast(this.t("gstudio_refreshed"), "ok");
+        await this.loadSources();
+      } catch (e) {
+        this.gstudio.error = e.message;
+      } finally {
+        this.gstudio.busy = false;
+      }
+    },
+
+    async disconnectGStudio() {
+      if (this.gstudio.busy) return;
+      this.gstudio.busy = true;
+      this.gstudio.error = "";
+      this.gstudio.message = "";
+      try {
+        const res = await this.api("/aistudio/disconnect", { method: "POST", body: {} });
+        this.gstudio.status = res && res.status;
+        this.gstudio.message = this.t("gstudio_disconnected");
+        this.toast(this.t("gstudio_disconnected"), "ok");
+        await this.loadSources();
+      } catch (e) {
+        this.gstudio.error = e.message;
+      } finally {
+        this.gstudio.busy = false;
+      }
     },
 
     // ---------- AI Studio (встроенный чат) ----------

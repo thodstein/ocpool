@@ -276,6 +276,9 @@ func (m *Manager) ApplyNodes(ctx context.Context, nodes []*Node) error {
 	}
 
 	// Сначала резервируем явно заданные порты, чтобы аллокатор их не выдал.
+	m.portsMu.Lock()
+	m.ports = make(map[int]struct{})
+	m.portsMu.Unlock()
 	for _, n := range nodes {
 		if n != nil && n.LocalPort > 0 {
 			m.reservePort(n.LocalPort)

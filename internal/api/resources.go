@@ -254,6 +254,11 @@ func splitCSVLine(line string) []string {
 
 func (s *Server) resetCooldown(w http.ResponseWriter, r *http.Request) {
 	id := pathID(r, "id")
+	// Сначала сбрасываем автообученный RPM-лимит в памяти движка: иначе
+	// отложенный flush метрик может вернуть старое значение в БД уже после сброса.
+	if s.deps.Engine != nil {
+		s.deps.Engine.ResetAccountRuntime(id)
+	}
 	if err := s.deps.Store.ResetCooldown(r.Context(), id); err != nil {
 		writeError(w, 400, err.Error())
 		return

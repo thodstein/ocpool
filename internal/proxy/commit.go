@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,11 +49,22 @@ func (h *Handler) commitLive(w http.ResponseWriter, r *http.Request, meta reques
 	// Специальный случай: кэш /models.
 	if meta.kind == epModels && live.resp.StatusCode == http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(live.body, 16<<20))
+		// В кэше храним сырой ответ upstream, а фильтрацию free-only применяем при
+		// отдаче (и на HIT) — смена pool.FreeOnly сразу отражается на выдаче.
 		h.modelsCachePut(meta.pool.ID, live.resp.StatusCode, live.resp.Header.Get("Content-Type"), body)
+		out := body
+		if meta.pool.FreeOnly {
+			out = filterFreeModelsJSON(body)
+		}
 		dst.Set("Content-Type", live.resp.Header.Get("Content-Type"))
+		// Тело могло измениться (фильтрация) — длина/валидаторы upstream больше не верны.
+		dst.Del("Content-Length")
+		dst.Del("ETag")
+		dst.Del("Content-MD5")
+		dst.Set("Content-Length", strconv.Itoa(len(out)))
 		w.WriteHeader(live.resp.StatusCode)
-		_, _ = w.Write(body)
-		h.recordRequest(meta, sel, live, live.resp.StatusCode, retries, hedged, started, body, nil, false, false)
+		_, _ = w.Write(out)
+		h.recordRequest(meta, sel, live, live.resp.StatusCode, retries, hedged, started, out, nil, false, false)
 		h.engine.ReportSuccess(r.Context(), sel.Account.ID, int(live.ttfb.Milliseconds()), 0, 0)
 		return
 	}
@@ -209,15 +221,20 @@ func (h *Handler) modelsCachePut(poolID string, status int, ct string, body []by
 	h.modelsCache[poolID] = &modelsCacheEntry{status: status, contentType: ct, body: bytes.Clone(body), at: time.Now()}
 }
 
-func (h *Handler) writeModelsCache(w http.ResponseWriter, e *modelsCacheEntry) {
+func (h *Handler) writeModelsCache(w http.ResponseWriter, e *modelsCacheEntry, freeOnly bool) {
 	ct := e.contentType
 	if ct == "" {
 		ct = "application/json"
 	}
+	body := e.body
+	if freeOnly {
+		body = filterFreeModelsJSON(body)
+	}
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("X-OCPool-Cache", "HIT")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(e.status)
-	_, _ = w.Write(e.body)
+	_, _ = w.Write(body)
 }
 
 func strPtr(s string) *string { return &s }

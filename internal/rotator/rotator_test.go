@@ -2,7 +2,9 @@ package rotator
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -355,5 +357,130 @@ func TestCooldownExpiryAllowsTrial(t *testing.T) {
 	}
 	if sel.Account.ID != a.ID {
 		t.Fatal("должен быть выбран единственный ключ")
+	}
+}
+
+// 429 оконной квоты (FreeUsageLimitError с длинным Retry-After) — не RPM-сигнал:
+// автообучение learned_rpm_limit не должно срабатывать, иначе ключ получает
+// искусственную паузу RPM после каждого запроса.
+func TestQuotaStyle429DoesNotLearnRPM(t *testing.T) {
+	env := newEnv(t)
+	env.pool(t, "go", storage.StrategyRoundRobin, 0, 5, nil)
+	a := env.account(t, "go", "sk-quota-429", 1)
+	ctx := context.Background()
+
+	for i := 0; i < 3; i++ {
+		sel := env.selectOrFail(t, "go", fmt.Sprintf("q-%d", i))
+		env.e.Release(sel.Account.ID)
+	}
+	h := http.Header{"Retry-After": {"3600"}}
+	body := []byte(`{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`)
+	kind := env.e.ReportFailure(ctx, a.ID, FailureInfo{Status: 429, Headers: h, Body: body})
+	if kind != KindRateLimit {
+		t.Fatalf("kind=%s, ожидался rate_limit", kind)
+	}
+	env.e.flushDirtyMetrics(ctx)
+	got, _ := env.st.GetAccount(ctx, a.ID)
+	if got.LearnedRPMLimit != 0 {
+		t.Fatalf("learned rpm = %d, оконная квота не должна обучать RPM", got.LearnedRPMLimit)
+	}
+	if got.State != storage.StateCooldownRate || got.CooldownUntil == nil {
+		t.Fatalf("состояние %s, ожидался cooldown rate limit по Retry-After", got.State)
+	}
+	if d := time.Until(*got.CooldownUntil); d < 55*time.Minute || d > 65*time.Minute {
+		t.Fatalf("Retry-After 3600s не учтён: %v", d)
+	}
+
+	// Контроль: короткий Retry-After (обычный RPM-лимит) по-прежнему обучает.
+	b := env.account(t, "go", "sk-rpm-429", 1)
+	env.e.Invalidate("go")
+	for i := 0; i < 4; i++ {
+		sel := env.selectOrFail(t, "go", fmt.Sprintf("r-%d", i))
+		env.e.Release(sel.Account.ID)
+	}
+	env.e.ReportFailure(ctx, b.ID, FailureInfo{Status: 429, Headers: http.Header{"Retry-After": {"5"}}})
+	env.e.flushDirtyMetrics(ctx)
+	gotB, _ := env.st.GetAccount(ctx, b.ID)
+	if gotB.LearnedRPMLimit != 3 {
+		t.Fatalf("learned rpm = %d, ожидалось 3 (K-1)", gotB.LearnedRPMLimit)
+	}
+}
+
+// GoUsageLimitError в теле 429 без Retry-After — тоже оконная квота, не RPM-сигнал.
+func TestUsageLimit429BodyWithoutHeaderDoesNotLearnRPM(t *testing.T) {
+	env := newEnv(t)
+	env.pool(t, "go", storage.StrategyRoundRobin, 0, 5, nil)
+	a := env.account(t, "go", "sk-go-limit", 1)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		sel := env.selectOrFail(t, "go", fmt.Sprintf("gl-%d", i))
+		env.e.Release(sel.Account.ID)
+	}
+	body := []byte(`{"type":"error","error":{"type":"GoUsageLimitError","message":"OpenCode Go usage limit reached (monthly)"}}`)
+	if kind := env.e.ReportFailure(ctx, a.ID, FailureInfo{Status: 429, Body: body}); kind != KindRateLimit {
+		t.Fatalf("kind=%s, ожидался rate_limit", kind)
+	}
+	env.e.flushDirtyMetrics(ctx)
+	got, _ := env.st.GetAccount(ctx, a.ID)
+	if got.LearnedRPMLimit != 0 {
+		t.Fatalf("learned rpm = %d, оконная квота без Retry-After не должна обучать RPM", got.LearnedRPMLimit)
+	}
+}
+
+// 400 «trains on request data» — политика организации, а не ошибка клиента:
+// классифицируется как ключевой блок (failover на другой ключ), а не KindClient.
+func TestPrivacyPolicy400ClassifiedAsKeyBlock(t *testing.T) {
+	body := []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"Every provider serving this model trains on request data. Turn on \"Allow paid endpoints that train on request data\" at https://opencode.ai/console/org_x/settings/privacy#training to use it."}}`)
+	kind := ClassifyBadRequest(FailureInfo{Status: 400, Body: body})
+	if kind != KindFreeTierBlock {
+		t.Fatalf("kind=%s, ожидался free_tier_block", kind)
+	}
+	// Произвольный текст 400 (даже со словами-маркерами вроде unauthorized/quota)
+	// обязан оставаться клиентской ошибкой — иначе один запрос переводит все ключи
+	// в INVALID/cooldown.
+	dangerous := [][]byte{
+		[]byte(`{"error":{"type":"invalid_request_error","message":"model unauthorized-free not found"}}`),
+		[]byte(`{"error":{"message":"invalid token in field: usage limit reached"}}`),
+		[]byte(`{"error":{"message":"insufficient_quota unauthorized rate_limit_error"}}`),
+		[]byte(`bad json`),
+	}
+	for _, b := range dangerous {
+		if got := ClassifyBadRequest(FailureInfo{Status: 400, Body: b}); got != KindClient {
+			t.Fatalf("400 %q классифицирован как %s, ожидался client", string(b), got)
+		}
+	}
+	// Не-400 статус через ClassifyBadRequest не классифицируется как ключевой отказ.
+	if got := ClassifyBadRequest(FailureInfo{Status: 403, Body: body}); got != KindClient {
+		t.Fatalf("403 через ClassifyBadRequest: %s", got)
+	}
+
+	env := newEnv(t)
+	env.pool(t, "zen", storage.StrategyRoundRobin, 0, 1, nil)
+	a := env.account(t, "zen", "sk-policy", 1)
+	ctx := context.Background()
+	env.e.ReportFailure(ctx, a.ID, FailureInfo{Status: 400, Body: body})
+	got, _ := env.st.GetAccount(ctx, a.ID)
+	if got.State != storage.StateCooldownFreeTier || got.CooldownUntil == nil {
+		t.Fatalf("состояние %s, ожидался COOLDOWN_FREE_TIER_BLOCK", got.State)
+	}
+}
+
+// Отключённый пул (enabled=false) не обслуживает запросы даже по явному ID.
+func TestDisabledPoolNotServiced(t *testing.T) {
+	env := newEnv(t)
+	env.pool(t, "go", storage.StrategyRoundRobin, 0, 1, nil)
+	env.account(t, "go", "sk-dis", 1)
+	ctx := context.Background()
+	p, err := env.st.GetPool(ctx, "go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Enabled = false
+	if err := env.st.UpdatePool(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	env.e.Invalidate("go")
+	if _, err := env.e.Select(ctx, SelectRequest{PoolID: "go", SessionKey: "s"}); !errors.Is(err, ErrPoolDisabled) {
+		t.Fatalf("err=%v, ожидался ErrPoolDisabled", err)
 	}
 }

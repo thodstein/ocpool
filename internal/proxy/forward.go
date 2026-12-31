@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -108,13 +109,18 @@ func (h *Handler) proxyRequest(w http.ResponseWriter, r *http.Request, poolID, s
 				}
 			}
 			meta.stream = gjson.GetBytes(bodyBytes, "stream").Bool()
-			meta.model = gjson.GetBytes(bodyBytes, "model").String()
+			if m, ok := extractModelJSON(bodyBytes); ok {
+				meta.model = m
+			}
 			contentLength = int64(len(bodyBytes))
 		}
 	}
 	meta.kind = classifyEndpoint(suffix)
-	if meta.model == "" && bodyBytes != nil {
-		meta.model = gjson.GetBytes(bodyBytes, "model").String()
+
+	// Free-only пул: платные модели и неподдерживаемые эндпоинты отклоняем
+	// до выбора ключа, чтобы не тратить квоту аккаунтов.
+	if !h.enforceFreeOnly(w, r, meta, bb != nil && !bb.passThrough) {
+		return
 	}
 
 	// Сессия: заголовок или синтетический стабильный ID из начала диалога.
@@ -136,7 +142,7 @@ func (h *Handler) proxyRequest(w http.ResponseWriter, r *http.Request, poolID, s
 	// Кэш /models на 15 минут.
 	if meta.kind == epModels && r.Method == http.MethodGet {
 		if entry := h.modelsCacheGet(pool.ID); entry != nil {
-			h.writeModelsCache(w, entry)
+			h.writeModelsCache(w, entry, pool.FreeOnly)
 			return
 		}
 	}
@@ -246,6 +252,10 @@ func (h *Handler) proxyRequest(w http.ResponseWriter, r *http.Request, poolID, s
 func (h *Handler) resolvePool(ctx context.Context, poolID string) (*storage.Pool, error) {
 	if poolID != "" {
 		if p, err := h.store.GetPool(ctx, poolID); err == nil {
+			// Отключённый пул (enabled=false) не обслуживает запросы даже по прямому пути.
+			if !p.Enabled {
+				return nil, fmt.Errorf("пул %s отключён", p.ID)
+			}
 			return p, nil
 		}
 	}
@@ -272,7 +282,7 @@ func (h *Handler) maxAttempts(ctx context.Context, poolID string) int {
 }
 
 func classifyEndpoint(suffix string) endpointKind {
-	s := strings.ToLower(suffix)
+	s := normalizedSuffix(suffix)
 	switch {
 	case strings.Contains(s, "/chat/completions"):
 		return epChat
@@ -280,7 +290,7 @@ func classifyEndpoint(suffix string) endpointKind {
 		return epMessages
 	case strings.Contains(s, "/responses"):
 		return epResponses
-	case strings.HasSuffix(s, "/models") || strings.Contains(s, "/models?"):
+	case s == "/models":
 		return epModels
 	default:
 		return epOther

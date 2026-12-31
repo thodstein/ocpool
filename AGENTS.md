@@ -74,8 +74,18 @@ OCPool — автономная локальная утилита для Windows
   `KindRateLimit`; `402`/quota → `KindQuota` (до 00:00 UTC, проба раз в 60 мин); `5xx`/сеть →
   `KindTransient` (30с→2м→5м; 3×5xx → breaker 5 мин); прокси → `KindProxy` (20с).
 - **RPM**: `EffectiveRPMLimit` = индивидуальный `rpm_soft_limit` → `pool.rpm_soft_limit_default` →
-  `learned_rpm_limit`. При достижении окна — `SOFT_RPM_PAUSED` до освобождения слота; при 429 —
-  автообучение `learned = K - 1`.
+  `learned_rpm_limit`. При достижении окна — `SOFT_RPM_PAUSED` до освобождения слота; при коротком
+  429 — автообучение `learned = K - 1` (оконные квоты с `Retry-After` > 60 с и маркерами
+  `FreeUsageLimitError`/`GoUsageLimitError` RPM не обучают). «Сбросить cooldown» очищает и `learned_rpm_limit`.
+- **Фри-пул `zen`** (`free_only = 1`, пул по умолчанию, `strict_round_robin`): upstream
+  `https://opencode.ai/inference/go/openai/v1` (прежний `https://opencode.ai/zen/v1` с API-ключами
+  отвечает 429 `FreeUsageLimitError`; `storage.MigrateZenPool` переводит legacy-пул при старте и после
+  импорта бэкапа), пропускает только модели `*-free` (`config.IsFreeModelID`, модель читается через
+  `encoding/json` — last-wins для дублей ключей), платные модели и неподдерживаемые запросы
+  (`POST /models`, `GET /models/{id}`, `/responses/{id}`, WS `/responses`) отклоняет 400 локально,
+  `GET /models` фильтрует до бесплатных моделей (fail-closed). 400 «trains on request data» — ключевой
+  блок (`rotator.ClassifyBadRequest` → `KindFreeTierBlock`, failover на другой ключ); прочие 400 —
+  `KindClient` без штрафа ключу. Отключённый пул (`enabled=false`) не обслуживает запросы (`ErrPoolDisabled`).
 - **Патчинг OpenCode**: `tidwall/sjson` по сырому JSONC (комментарии сохраняются), BOM снимается,
   бэкап `*.ocpool.bak.<YYYYMMDD-HHMMSS>` (≤5), атомарная запись tmp → Sync → Rename, затем
   обязательная проверка `verifyNonDestructive`.

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -83,6 +84,33 @@ func (h *Handler) attemptOnce(parent context.Context, sel *rotator.Selection, me
 		}
 		kind := rotator.ClassifyFailure(info)
 		return &attemptResult{sel: sel, fail: &failResult{info: info, kind: kind}}
+	}
+
+	// 400 может означать блокировку ключа/организации (например, запрет обучения
+	// на данных запроса): уточняем классификацию по телу и при необходимости
+	// уводим запрос на другой ключ. Прочие 400 — клиентская ошибка: отдаём как есть.
+	if resp.StatusCode == http.StatusBadRequest {
+		snippet, rerr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		info := rotator.FailureInfo{Status: resp.StatusCode, Headers: resp.Header, Body: snippet}
+		if kind := rotator.ClassifyBadRequest(info); kind != rotator.KindClient {
+			_ = resp.Body.Close()
+			cancel()
+			return &attemptResult{sel: sel, fail: &failResult{info: info, kind: kind}}
+		}
+		// Обычный клиентский 400 отдаём целиком: прочитанный префикс + остаток потока.
+		var body io.ReadCloser
+		if rerr == nil && len(snippet) >= 64<<10 {
+			body = io.NopCloser(io.MultiReader(bytes.NewReader(snippet), resp.Body))
+		} else {
+			_ = resp.Body.Close()
+			body = io.NopCloser(bytes.NewReader(snippet))
+		}
+		// Длина тела изменилась (префикс + поток) — Content-Length upstream не подходит.
+		resp.Header.Del("Content-Length")
+		resp.ContentLength = -1
+		return &attemptResult{sel: sel, live: &liveResponse{
+			resp: resp, body: body, ttfb: ttfb, proxyNode: node, proxyURL: proxyURL, cancel: cancel,
+		}}
 	}
 
 	// SSE: инспекция первого события до отправки клиенту.

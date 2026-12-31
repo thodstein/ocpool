@@ -372,11 +372,12 @@ WHERE id=?`,
 	return err
 }
 
-// ResetCooldown немедленно возвращает ключ в ACTIVE и сбрасывает backoff.
+// ResetCooldown немедленно возвращает ключ в ACTIVE и сбрасывает backoff,
+// а также автообученный лимит RPM (он мог быть снижен ошибочными 429).
 func (s *Store) ResetCooldown(ctx context.Context, id string) error {
 	res, err := s.writer.ExecContext(ctx, `
 UPDATE accounts SET state=?, cooldown_until=NULL, backoff_step=0,
-	last_error=NULL, last_http_status=NULL WHERE id=?`, StateActive, id)
+	learned_rpm_limit=0, last_error=NULL, last_http_status=NULL WHERE id=?`, StateActive, id)
 	if err != nil {
 		return err
 	}

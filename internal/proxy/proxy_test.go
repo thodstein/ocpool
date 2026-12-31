@@ -731,3 +731,356 @@ func TestHealthEndpoint(t *testing.T) {
 		t.Fatalf("без токена ожидался 401, получено %d", resp2.StatusCode)
 	}
 }
+
+// free-only пул: платная модель отклоняется локально (HTTP 400) без вызова
+// upstream и без штрафа ключу; бесплатная модель (-free) проходит.
+func TestFreeOnlyPoolRejectsPaidModel(t *testing.T) {
+	env := newProxyEnv(t, envOpts{poolMut: func(p *storage.Pool) { p.FreeOnly = true }})
+
+	do := func(method, path, body string, hdr map[string]string) (*http.Response, string) {
+		t.Helper()
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, env.srv.URL+path, rd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer local-token")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, string(b)
+	}
+
+	resp, body := env.post("/pool/go/v1/chat/completions", "", chatBody("deepseek-v4.1-flash", false))
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("платная модель: status=%d body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "invalid_request_error") || !strings.Contains(body, "deepseek-v4.1-flash") {
+		t.Fatalf("ожидалась ошибка invalid_request_error с именем модели: %s", body)
+	}
+	if n := len(env.mock.getCalls()); n != 0 {
+		t.Fatalf("платная модель не должна доходить до upstream, вызовов: %d", n)
+	}
+	if st := env.accountState(env.accounts[0].ID); st != storage.StateActive {
+		t.Fatalf("отказ free-only не должен штрафовать ключ, состояние %s", st)
+	}
+
+	// Дублирующийся ключ model: upstream-парсеры берут ПОСЛЕДНЕЕ значение,
+	// guard обязан видеть то же самое (иначе платная модель просочилась бы).
+	resp, body = env.post("/pool/go/v1/chat/completions", "",
+		`{"model":"iceman-contributor-free","model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "deepseek-v4.1-flash") {
+		t.Fatalf("дубль model: status=%d body=%s", resp.StatusCode, body)
+	}
+	// Нестроковый model отклоняется.
+	if resp, body = env.post("/pool/go/v1/chat/completions", "", `{"model":123,"messages":[]}`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("нестроковый model: status=%d body=%s", resp.StatusCode, body)
+	}
+	// Запрос без модели тоже отклоняется.
+	if resp, body = env.post("/pool/go/v1/chat/completions", "", `{"messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("без модели: status=%d body=%s", resp.StatusCode, body)
+	}
+	// Неподдерживаемый POST-эндпоинт в free-only пул не проходит.
+	if resp, body = env.post("/pool/go/v1/embeddings", "", `{"model":"text-embedding-3-small","input":"x"}`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("embeddings: status=%d body=%s", resp.StatusCode, body)
+	}
+	// POST /models и точечный GET /models/{id} не проходят.
+	if resp, body = do(http.MethodPost, "/pool/go/v1/models", `{"model":"x"}`, nil); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /models: status=%d body=%s", resp.StatusCode, body)
+	}
+	if resp, body = do(http.MethodGet, "/pool/go/v1/models/deepseek-v4.1-flash", "", nil); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("GET /models/{id}: status=%d body=%s", resp.StatusCode, body)
+	}
+	// Операции над конкретным ответом /responses/{id} и WebSocket /responses запрещены.
+	if resp, body = do(http.MethodGet, "/pool/go/v1/responses/resp_123", "", nil); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("GET /responses/{id}: status=%d body=%s", resp.StatusCode, body)
+	}
+	wsResp, wsBody := do(http.MethodGet, "/pool/go/v1/responses", "", map[string]string{
+		"Connection":            "Upgrade",
+		"Upgrade":               "websocket",
+		"Sec-WebSocket-Version": "13",
+		"Sec-WebSocket-Key":     "dGhlIHNhbXBsZSBub25jZQ==",
+	})
+	if wsResp.StatusCode != http.StatusBadRequest || !strings.Contains(wsBody, "WebSocket") {
+		t.Fatalf("WS /responses: status=%d body=%s", wsResp.StatusCode, wsBody)
+	}
+	if n := len(env.mock.getCalls()); n != 0 {
+		t.Fatalf("отклонённые free-only запросы не должны доходить до upstream, вызовов: %d", n)
+	}
+
+	// Бесплатная модель проходит как обычно (и это единственный вызов upstream).
+	resp, body = env.post("/pool/go/v1/chat/completions", "", chatBody("iceman-contributor-free", false))
+	if resp.StatusCode != 200 {
+		t.Fatalf("free-модель: status=%d body=%s", resp.StatusCode, body)
+	}
+	if n := len(env.mock.getCalls()); n != 1 {
+		t.Fatalf("ожидался 1 вызов upstream, было %d", n)
+	}
+}
+
+// free-only пул: /messages отвечает 400 в формате Anthropic.
+func TestFreeOnlyPoolAnthropicErrorShape(t *testing.T) {
+	env := newProxyEnv(t, envOpts{poolMut: func(p *storage.Pool) { p.FreeOnly = true }})
+	resp, body := env.post("/pool/go/v1/messages", "",
+		`{"model":"claude-sonnet-4-5","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	var parsed struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+		t.Fatalf("ответ не JSON: %v (%s)", err, body)
+	}
+	if parsed.Type != "error" || parsed.Error.Type != "invalid_request_error" {
+		t.Fatalf("ожидался Anthropic-формат ошибки: %s", body)
+	}
+	if !strings.Contains(parsed.Error.Message, "claude-sonnet-4-5") {
+		t.Fatalf("в сообщении должна быть модель: %s", parsed.Error.Message)
+	}
+	if n := len(env.mock.getCalls()); n != 0 {
+		t.Fatalf("платная модель не должна доходить до upstream, вызовов: %d", n)
+	}
+}
+
+// free-only пул: /models отдаёт только бесплатные модели и кэширует результат.
+func TestFreeOnlyPoolFiltersModels(t *testing.T) {
+	env := newProxyEnv(t, envOpts{
+		accounts: []string{"sk-models"},
+		poolMut:  func(p *storage.Pool) { p.FreeOnly = true },
+	})
+	upstreamBody := `{"object":"list","data":[{"id":"deepseek-v4.1-flash"},{"id":"iceman-contributor-free","name":"Iceman"},{"id":"beam-contributor"},{"id":"deepseek-v4.1-flash-free","name":"DS Free"}]}`
+	env.mock.setBehavior("sk-models", func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(upstreamBody))
+	})
+
+	getModels := func(path string) (*http.Response, string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, env.srv.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer local-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("чтение тела /models (%s): %v", path, err)
+		}
+		if resp.ContentLength >= 0 && resp.ContentLength != int64(len(b)) {
+			t.Fatalf("Content-Length=%d, тела прочитано %d", resp.ContentLength, len(b))
+		}
+		return resp, string(b)
+	}
+
+	checkFreeOnlyList := func(body string) {
+		t.Helper()
+		var list struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(body), &list); err != nil {
+			t.Fatalf("ответ /models не JSON: %v (%s)", err, body)
+		}
+		ids := make([]string, 0, len(list.Data))
+		for _, m := range list.Data {
+			ids = append(ids, m.ID)
+		}
+		if len(ids) != 2 || ids[0] != "iceman-contributor-free" || ids[1] != "deepseek-v4.1-flash-free" {
+			t.Fatalf("ожидались только free-модели, получено %v", ids)
+		}
+	}
+
+	resp, body := getModels("/pool/go/v1/models")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	checkFreeOnlyList(body)
+
+	// Второй запрос — из кэша, тоже отфильтрованный, без нового вызова upstream.
+	resp2, body2 := getModels("/pool/go/v1/models")
+	if resp2.StatusCode != 200 || resp2.Header.Get("X-OCPool-Cache") != "HIT" {
+		t.Fatalf("ожидался кэш: status=%d cache=%q", resp2.StatusCode, resp2.Header.Get("X-OCPool-Cache"))
+	}
+	checkFreeOnlyList(body2)
+
+	// /models/ (со слэшем) — тоже epModels, отдаётся из кэша и отфильтрован.
+	respSlash, bodySlash := getModels("/pool/go/v1/models/")
+	if respSlash.StatusCode != 200 || respSlash.Header.Get("X-OCPool-Cache") != "HIT" {
+		t.Fatalf("/models/: status=%d cache=%q", respSlash.StatusCode, respSlash.Header.Get("X-OCPool-Cache"))
+	}
+	checkFreeOnlyList(bodySlash)
+	if n := len(env.mock.getCalls()); n != 1 {
+		t.Fatalf("ожидался 1 вызов upstream (кэш), было %d", n)
+	}
+}
+
+// Кэш /models хранит сырой ответ upstream: переключение free_only сразу
+// отражается на выдаче (без устаревания на 15 минут).
+func TestModelsCacheReFiltersOnFreeOnlyToggle(t *testing.T) {
+	env := newProxyEnv(t, envOpts{accounts: []string{"sk-models"}})
+	upstreamBody := `{"object":"list","data":[{"id":"deepseek-v4.1-flash"},{"id":"iceman-contributor-free"}]}`
+	env.mock.setBehavior("sk-models", func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(upstreamBody))
+	})
+	getModels := func() string {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/pool/go/v1/models", nil)
+		req.Header.Set("Authorization", "Bearer local-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("чтение /models: %v", err)
+		}
+		return string(b)
+	}
+
+	// 1. free_only=false: полный список (в т.ч. платная модель).
+	if body := getModels(); !strings.Contains(body, "deepseek-v4.1-flash") {
+		t.Fatalf("без free_only ожидался полный список: %s", body)
+	}
+	// 2. Включаем free_only — из того же кэша отдаётся отфильтрованный список.
+	ctx := context.Background()
+	p, err := env.store.GetPool(ctx, "go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.FreeOnly = true
+	if err := env.store.UpdatePool(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if body := getModels(); strings.Contains(body, `"deepseek-v4.1-flash"`) || !strings.Contains(body, "iceman-contributor-free") {
+		t.Fatalf("после включения free_only кэш должен фильтроваться: %s", body)
+	}
+	// 3. Выключаем обратно — снова полный список из того же кэша.
+	p.FreeOnly = false
+	if err := env.store.UpdatePool(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if body := getModels(); !strings.Contains(body, `"deepseek-v4.1-flash"`) {
+		t.Fatalf("после выключения free_only ожидался полный список: %s", body)
+	}
+	if n := len(env.mock.getCalls()); n != 1 {
+		t.Fatalf("ожидался 1 вызов upstream (кэш), было %d", n)
+	}
+}
+
+// 400 «trains on request data» — блокировка ключа/организации: запрос прозрачно
+// уходит на другой ключ, а первый получает cooldown, а не отдаётся клиенту.
+func TestPolicy400Failover(t *testing.T) {
+	env := newProxyEnv(t, envOpts{})
+	env.mock.setBehavior("sk-key-1", func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"Every provider serving this model trains on request data. Turn on \"Allow paid endpoints that train on request data\" at https://opencode.ai/console/org_x/settings/privacy#training to use it."}}`))
+	})
+	resp, body := env.post("/pool/go/v1/chat/completions", "", chatBody("iceman-contributor-free", false))
+	if resp.StatusCode != 200 {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	calls := env.mock.getCalls()
+	if len(calls) < 2 || calls[0].Key == calls[1].Key {
+		t.Fatalf("ожидался повтор на другом ключе: %+v", calls)
+	}
+	if st := env.accountState(env.accounts[0].ID); st != storage.StateCooldownFreeTier {
+		t.Fatalf("первый ключ должен получить COOLDOWN_FREE_TIER_BLOCK, получено %s", st)
+	}
+}
+
+// Обычный 400 (даже со словами-маркерами в теле) — клиентская ошибка:
+// отдаётся клиенту без повтора и НЕ переводит ключи в INVALID/cooldown.
+func TestOrdinary400WithMarkersDoesNotFailover(t *testing.T) {
+	env := newProxyEnv(t, envOpts{})
+	env.mock.setBehavior("sk-key-1", func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","message":"model unauthorized-free not found: invalid token"}}`))
+	})
+	resp, body := env.post("/pool/go/v1/chat/completions", "", chatBody("unauthorized-free", false))
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "unauthorized-free") {
+		t.Fatalf("тело 400 должно быть передано клиенту: %s", body)
+	}
+	if n := len(env.mock.getCalls()); n != 1 {
+		t.Fatalf("обычный 400 не должен ретраиться, вызовов: %d", n)
+	}
+	for _, a := range env.accounts {
+		if st := env.accountState(a.ID); st != storage.StateActive {
+			t.Fatalf("ключ %s получил состояние %s, ожидался ACTIVE", a.Label, st)
+		}
+	}
+}
+
+// Обычный 400 с телом больше 64 КиБ передаётся клиенту целиком (без усечения).
+func TestLarge400BodyForwardedIntact(t *testing.T) {
+	env := newProxyEnv(t, envOpts{})
+	big := strings.Repeat("e", 80<<10)
+	env.mock.setBehavior("sk-key-1", func(w http.ResponseWriter, r *http.Request, body []byte) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(big))
+	})
+	resp, body := env.post("/pool/go/v1/chat/completions", "", chatBody("gpt-4o", false))
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status=%d", resp.StatusCode)
+	}
+	if len(body) != len(big) {
+		t.Fatalf("тело 400 усечено: получено %d из %d байт", len(body), len(big))
+	}
+	if n := len(env.mock.getCalls()); n != 1 {
+		t.Fatalf("вызовов: %d", n)
+	}
+}
+
+// Отключённый пул (enabled=false) не обслуживает запросы даже по явному /pool/{id}/v1.
+func TestDisabledPoolRejected(t *testing.T) {
+	env := newProxyEnv(t, envOpts{})
+	ctx := context.Background()
+	p, err := env.store.GetPool(ctx, "go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Enabled = false
+	if err := env.store.UpdatePool(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	env.engine.Invalidate("go")
+
+	resp, body := env.post("/pool/go/v1/chat/completions", "", chatBody("gpt-4o", false))
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("отключённый пул: status=%d body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "pool_unavailable") || !strings.Contains(body, "отключ") {
+		t.Fatalf("ожидалась ошибка pool_unavailable: %s", body)
+	}
+	if n := len(env.mock.getCalls()); n != 0 {
+		t.Fatalf("отключённый пул не должен ходить в upstream, вызовов: %d", n)
+	}
+}

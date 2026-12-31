@@ -102,12 +102,49 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("statement failed: %w\nSQL: %s", err, firstLine(stmt))
 		}
 	}
+	// Колонки, добавленные после первого релиза: CREATE TABLE IF NOT EXISTS
+	// не меняет уже существующие таблицы, поэтому докатываем их отдельно.
+	if err := s.ensureColumn(ctx, "pools", "free_only", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("миграция pools.free_only: %w", err)
+	}
 	// Версия схемы для будущих миграций.
 	var v int
 	if err := s.writer.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err == nil && v < 1 {
 		_, _ = s.writer.ExecContext(ctx, `PRAGMA user_version = 1`)
 	}
 	return nil
+}
+
+// ensureColumn добавляет колонку в существующую таблицу, если её ещё нет.
+// Имена table/column — только внутренние константы, не пользовательский ввод.
+func (s *Store) ensureColumn(ctx context.Context, table, column, ddl string) error {
+	rows, err := s.writer.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if found {
+		return nil
+	}
+	_, err = s.writer.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+column+` `+ddl)
+	return err
 }
 
 func firstLine(s string) string {
@@ -158,6 +195,7 @@ func schemaStatements() []string {
     max_concurrent_per_key INTEGER NOT NULL DEFAULT 1,
     max_wait_exhausted_sec INTEGER NOT NULL DEFAULT 15,
     rpm_soft_limit_default INTEGER NOT NULL DEFAULT 0,
+    free_only INTEGER NOT NULL DEFAULT 0,
     hedge_enabled INTEGER NOT NULL DEFAULT 0,
     hedge_delay_ms INTEGER NOT NULL DEFAULT 4000,
     prewarm_connections INTEGER NOT NULL DEFAULT 1,

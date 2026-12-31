@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -340,6 +341,211 @@ func TestStatsSince(t *testing.T) {
 	}
 	if st2.AvgTTFB <= 0 {
 		t.Fatal("avg ttfb should be > 0")
+	}
+}
+
+func TestPoolFreeOnlyPersistence(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	seedPool(t, st, "go")
+
+	p := &Pool{
+		ID: "zen", Name: "zen", UpstreamBaseURL: "https://example.com/v1", ProviderID: "p",
+		Strategy: StrategyRoundRobin, StickyTTLsec: 1800, MaxConcurrentPerKey: 1,
+		MaxWaitExhaustedSec: 15, HedgeDelayMs: 4000, FreeOnly: true, Enabled: true,
+	}
+	if err := st.CreatePool(ctx, p); err != nil {
+		t.Fatalf("create zen: %v", err)
+	}
+	got, err := st.GetPool(ctx, "zen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.FreeOnly {
+		t.Fatal("free_only должен сохраниться при создании")
+	}
+	goPool, err := st.GetPool(ctx, "go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if goPool.FreeOnly {
+		t.Fatal("обычный пул не должен получить free_only")
+	}
+
+	got.FreeOnly = false
+	if err := st.UpdatePool(ctx, got); err != nil {
+		t.Fatalf("update pool: %v", err)
+	}
+	got, _ = st.GetPool(ctx, "zen")
+	if got.FreeOnly {
+		t.Fatal("free_only=false должен сохраниться при обновлении")
+	}
+	got.FreeOnly = true
+	if err := st.UpdatePool(ctx, got); err != nil {
+		t.Fatalf("update pool back: %v", err)
+	}
+	got, _ = st.GetPool(ctx, "zen")
+	if !got.FreeOnly {
+		t.Fatal("free_only=true должен сохраниться при обновлении")
+	}
+}
+
+// База, созданная до появления pools.free_only (v1.0.4), должна мигрировать
+// при открытии: колонка добавляется, старые строки читаются с free_only=false.
+func TestMigrationAddsFreeOnlyColumn(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "old.db")
+	c, err := crypto.LoadOrCreateMasterKey(filepath.Join(dir, "master.key.dpapi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", DSN(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.Exec(`CREATE TABLE pools (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    upstream_base_url TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    strategy TEXT NOT NULL DEFAULT 'burst_sticky',
+    sticky_ttl_sec INTEGER NOT NULL DEFAULT 1800,
+    max_concurrent_per_key INTEGER NOT NULL DEFAULT 1,
+    max_wait_exhausted_sec INTEGER NOT NULL DEFAULT 15,
+    rpm_soft_limit_default INTEGER NOT NULL DEFAULT 0,
+    hedge_enabled INTEGER NOT NULL DEFAULT 0,
+    hedge_delay_ms INTEGER NOT NULL DEFAULT 4000,
+    prewarm_connections INTEGER NOT NULL DEFAULT 1,
+    fallback_pool_id TEXT,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`)
+	if err != nil {
+		t.Fatalf("old schema: %v", err)
+	}
+	_, err = raw.Exec(`INSERT INTO pools (id, name, upstream_base_url, provider_id) VALUES ('zen', 'OpenCode Zen Free', 'https://opencode.ai/zen/v1', 'p')`)
+	if err != nil {
+		t.Fatalf("insert old row: %v", err)
+	}
+	_ = raw.Close()
+
+	st, err := Open(dbPath, c)
+	if err != nil {
+		t.Fatalf("open old db: %v", err)
+	}
+	ctx := context.Background()
+	got, err := st.GetPool(ctx, "zen")
+	if err != nil {
+		t.Fatalf("get zen: %v", err)
+	}
+	if got.FreeOnly {
+		t.Fatal("старая строка должна читаться с free_only=false")
+	}
+	if got.UpstreamBaseURL != "https://opencode.ai/zen/v1" {
+		t.Fatalf("upstream изменён миграцией: %s", got.UpstreamBaseURL)
+	}
+	var cnt int
+	if err := st.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('pools') WHERE name='free_only'`).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 1 {
+		t.Fatalf("колонка free_only не добавлена: cnt=%d", cnt)
+	}
+	_ = st.Close()
+
+	// Повторное открытие (ensureColumn при уже существующей колонке) идемпотентно.
+	st2, err := Open(dbPath, c)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	_ = st2.Close()
+}
+
+func TestResetCooldownClearsLearnedRPM(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	seedPool(t, st, "go")
+	acc, err := st.CreateAccount(ctx, AccountInput{PoolID: "go", Label: "a", APIKey: "sk-reset"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAccountMetrics(ctx, acc.ID, 123, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetAccountState(ctx, acc.ID, StateCooldownRate, ptrTimeT(time.Now().Add(time.Hour)), 2, "429", intPtr(429)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ResetCooldown(ctx, acc.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetAccount(ctx, acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != StateActive || got.CooldownUntil != nil || got.BackoffStep != 0 {
+		t.Fatalf("reset не сбросил состояние: state=%s cooldown=%v step=%d", got.State, got.CooldownUntil, got.BackoffStep)
+	}
+	if got.LearnedRPMLimit != 0 {
+		t.Fatalf("reset должен сбрасывать learned_rpm_limit, получено %d", got.LearnedRPMLimit)
+	}
+	if got.LastError != nil || got.LastHTTPStatus != nil {
+		t.Fatalf("reset должен очищать last_error/last_http_status: %v %v", got.LastError, got.LastHTTPStatus)
+	}
+	if got.EWMATTFBMs != 123 {
+		t.Fatalf("EWMA не должен сбрасываться: %v", got.EWMATTFBMs)
+	}
+}
+
+func TestMigrateZenPool(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+
+	// Нет пула zen — миграция ничего не делает и не падает.
+	if changed, err := st.MigrateZenPool(ctx); err != nil || changed {
+		t.Fatalf("без zen: changed=%v err=%v", changed, err)
+	}
+
+	// Legacy-адрес (в т.ч. с хвостовым слэшем) → новый эндпоинт + free_only.
+	legacy := &Pool{
+		ID: "zen", Name: "OpenCode Zen Free", UpstreamBaseURL: "https://opencode.ai/zen/v1/",
+		ProviderID: "p", Strategy: StrategyRoundRobin, StickyTTLsec: 1800,
+		MaxConcurrentPerKey: 1, MaxWaitExhaustedSec: 15, HedgeDelayMs: 4000, Enabled: true,
+	}
+	if err := st.CreatePool(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := st.MigrateZenPool(ctx)
+	if err != nil || !changed {
+		t.Fatalf("миграция legacy zen: changed=%v err=%v", changed, err)
+	}
+	got, err := st.GetPool(ctx, "zen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UpstreamBaseURL != "https://opencode.ai/inference/go/openai/v1" {
+		t.Fatalf("upstream после миграции: %s", got.UpstreamBaseURL)
+	}
+	if !got.FreeOnly {
+		t.Fatal("после миграции zen должен быть free_only")
+	}
+
+	// Повторный запуск идемпотентен.
+	if changed, err := st.MigrateZenPool(ctx); err != nil || changed {
+		t.Fatalf("повторная миграция: changed=%v err=%v", changed, err)
+	}
+
+	// Пул уже на новом адресе: пользовательский free_only=false не перетирается.
+	got.FreeOnly = false
+	if err := st.UpdatePool(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := st.MigrateZenPool(ctx); err != nil || changed {
+		t.Fatalf("кастомный zen не должен мигрировать: changed=%v err=%v", changed, err)
+	}
+	got, _ = st.GetPool(ctx, "zen")
+	if got.FreeOnly {
+		t.Fatal("MigrateZenPool не должен перетирать free_only у уже мигрированного пула")
 	}
 }
 

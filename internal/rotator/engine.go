@@ -17,6 +17,7 @@ var (
 	ErrNoAccounts   = errors.New("в пуле нет аккаунтов")
 	ErrNoHealthyKey = errors.New("нет доступных здоровых ключей")
 	ErrPoolNotFound = errors.New("пул не найден")
+	ErrPoolDisabled = errors.New("пул отключён")
 	ErrExhausted    = errors.New("все ключи пула истощены")
 )
 
@@ -162,6 +163,17 @@ func (e *Engine) Invalidate(poolID string) {
 	delete(e.cache, poolID)
 }
 
+// ResetAccountRuntime сбрасывает в памяти автообученный RPM-лимит аккаунта.
+// Вызывается перед ручным сбросом cooldown, чтобы отложенный flush метрик
+// (dirty) не вернул старое значение learned_rpm_limit обратно в БД.
+func (e *Engine) ResetAccountRuntime(accountID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if a, ok := e.findAccountLocked(accountID); ok {
+		a.LearnedRPMLimit = 0
+	}
+}
+
 // Close останавливает фоновые горутины.
 func (e *Engine) Close() {
 	select {
@@ -263,10 +275,14 @@ func (e *Engine) ensurePool(ctx context.Context, poolID string) (*poolCache, err
 }
 
 // resolvePool находит пул по ID или пул по умолчанию.
+// Явно указанный отключённый пул (enabled=false) не обслуживается.
 func (e *Engine) resolvePool(ctx context.Context, poolID string) (*storage.Pool, error) {
 	if poolID != "" {
 		p, err := e.store.GetPool(ctx, poolID)
 		if err == nil {
+			if !p.Enabled {
+				return nil, ErrPoolDisabled
+			}
 			return p, nil
 		}
 		if !errors.Is(err, storage.ErrNotFound) {

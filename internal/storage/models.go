@@ -39,6 +39,7 @@ type Pool struct {
 	MaxConcurrentPerKey int       `json:"max_concurrent_per_key"`
 	MaxWaitExhaustedSec int       `json:"max_wait_exhausted_sec"`
 	RPMSoftLimitDefault int       `json:"rpm_soft_limit_default"`
+	FreeOnly            bool      `json:"free_only"`
 	HedgeEnabled        bool      `json:"hedge_enabled"`
 	HedgeDelayMs        int       `json:"hedge_delay_ms"`
 	PrewarmConnections  bool      `json:"prewarm_connections"`

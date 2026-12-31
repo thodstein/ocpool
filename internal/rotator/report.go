@@ -63,6 +63,17 @@ func (e *Engine) ReportSuccess(ctx context.Context, accountID string, ttfbMS int
 	}
 }
 
+// isQuotaStyleRateLimit сообщает, что 429 вызван оконной квотой (usage/quota),
+// а не превышением частоты запросов: длинный Retry-After (> 1 минуты) или
+// маркеры FreeUsageLimitError/GoUsageLimitError в теле. Такие 429 не должны
+// обучать RPM-лимит, иначе ключ получает искусственную паузу после каждого запроса.
+func isQuotaStyleRateLimit(fi FailureInfo, now time.Time) bool {
+	if ra, ok := RetryAfterDuration(fi.Headers, now); ok && ra > time.Minute {
+		return true
+	}
+	return containsAny(strings.ToLower(string(fi.Body)), markersUsageQuota)
+}
+
 // ReportFailure классифицирует отказ, двигает конечный автомат и возвращает вид отказа.
 func (e *Engine) ReportFailure(ctx context.Context, accountID string, fi FailureInfo) FailureKind {
 	kind := ClassifyFailure(fi)
@@ -90,8 +101,9 @@ func (e *Engine) ReportFailure(ctx context.Context, accountID string, fi Failure
 	breakerFails := br.consecutive5xx
 
 	// Автообучение RPM: если 429 пришёл после K запросов в текущем окне —
-	// безопасный лимит = K-1 (ТЗ п.4.4.25).
-	if kind == KindRateLimit {
+	// безопасный лимит = K-1 (ТЗ п.4.4.25). Оконные квоты (FreeUsageLimitError
+	// и подобные, Retry-After больше минуты) не являются RPM-сигналом.
+	if kind == KindRateLimit && !isQuotaStyleRateLimit(fi, now) {
 		if w := e.windows[accountID]; w != nil {
 			k := w.count(now, 60*time.Second)
 			if k > 0 {

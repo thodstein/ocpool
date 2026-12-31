@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
+	"ocpool/internal/config"
 	"ocpool/internal/opencode"
 	"ocpool/internal/singbox"
 	"ocpool/internal/storage"
@@ -367,18 +367,16 @@ func (s *Server) fetchPoolModels(ctx context.Context, pool *storage.Pool) ([]ope
 	if err != nil {
 		return nil, err
 	}
-	// Фри-пул zen: в провайдера OpenCode отдаём ТОЛЬКО бесплатные модели (-free),
-	// чтобы не подсовывать платные модели Zen в «OpenCode Free Pool».
-	if pool.ID == "zen" {
+	// Фри-пул (free_only): в провайдера OpenCode отдаём ТОЛЬКО бесплатные модели (-free),
+	// чтобы не подсовывать платные модели в «OpenCode Free Pool».
+	if pool.FreeOnly {
 		free := make([]opencode.ModelInfo, 0, len(models))
 		for _, m := range models {
-			if strings.HasSuffix(m.ID, "-free") {
+			if config.IsFreeModelID(m.ID) {
 				free = append(free, m)
 			}
 		}
-		if len(free) > 0 {
-			return free, nil
-		}
+		return free, nil
 	}
 	return models, nil
 }

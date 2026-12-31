@@ -237,11 +237,15 @@ func (a *App) seed(ctx context.Context) error {
 	st := a.store
 	for _, sp := range config.SeedPools() {
 		if _, err := st.GetPool(ctx, sp.ID); errors.Is(err, storage.ErrNotFound) {
+			strategy := sp.Strategy
+			if strategy == "" {
+				strategy = storage.StrategyBurstSticky
+			}
 			p := &storage.Pool{
 				ID: sp.ID, Name: sp.Name, UpstreamBaseURL: sp.UpstreamBase,
-				ProviderID: sp.ProviderID, Strategy: storage.StrategyBurstSticky,
+				ProviderID: sp.ProviderID, Strategy: strategy,
 				StickyTTLsec: 1800, MaxConcurrentPerKey: 1, MaxWaitExhaustedSec: 15,
-				RPMSoftLimitDefault: 0, HedgeEnabled: false, HedgeDelayMs: 4000,
+				RPMSoftLimitDefault: 0, FreeOnly: sp.FreeOnly, HedgeEnabled: false, HedgeDelayMs: 4000,
 				PrewarmConnections: true, IsDefault: sp.DefaultPool, Enabled: true,
 			}
 			if err := st.CreatePool(ctx, p); err != nil {
@@ -250,6 +254,13 @@ func (a *App) seed(ctx context.Context) error {
 		} else if err != nil {
 			return err
 		}
+	}
+
+	// Миграция встроенного фри-пула zen: legacy Zen-эндпоинт с API-ключами
+	// отвечает 429 FreeUsageLimitError — переводим его на рабочий эндпоинт
+	// бесплатных моделей (подробности в storage.MigrateZenPool).
+	if _, err := st.MigrateZenPool(ctx); err != nil {
+		return err
 	}
 
 	defaults := map[string]string{
@@ -581,6 +592,10 @@ func (a *App) checkModelDrift() {
 	}
 	var upIDs []string
 	for _, m := range models {
+		// Free-only пул отдаёт в OpenCode только бесплатные модели — сверяем с тем же списком.
+		if pool.FreeOnly && !config.IsFreeModelID(m.ID) {
+			continue
+		}
 		upIDs = append(upIDs, m.ID)
 	}
 	drift := opencode.CompareModels(cfgModels, upIDs)

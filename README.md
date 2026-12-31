@@ -8,11 +8,13 @@
 
 ## Возможности
 
-- **Мульти-пулы**: `go` (по умолчанию), `zen` и пользовательские пулы с произвольным upstream.
+- **Мульти-пулы**: `zen` — встроенный фри-пул по умолчанию (`strict_round_robin`, только бесплатные модели `*-free`, upstream `https://opencode.ai/inference/go/openai/v1`), `go` — платные модели подписки OpenCode Go (`https://opencode.ai/zen/go/v1`), плюс пользовательские пулы с произвольным upstream.
+- **Free-only пул** (`free_only`): пропускает только бесплатные модели (`*-free`, например `iceman-contributor-free`); платные модели, дублирующийся/нестроковый `model`, неподдерживаемые POST-эндпоинты, точечный `GET /models/{id}`, операции `/responses/{id}` и WebSocket `/responses` отклоняются локально (HTTP 400, без вызова upstream и без расхода квоты). `GET /models` фильтрует выдачу до бесплатных моделей (кэш хранит сырой ответ, фильтрация применяется при каждой отдаче).
 - **Протоколы**: OpenAI Chat Completions, OpenAI Responses API (HTTP/SSE и WebSocket), Anthropic Messages, `GET /models` (кэш 15 минут).
 - **Ротация**: стратегии `burst_sticky` (по умолчанию), `sticky_failover`, `strict_round_robin`, `least_used`, `weighted_cycle` — переключаются на лету из Web UI и трея.
 - **High-Throughput**: упреждающий Sliding Window RPM-лимитер с автообучением, EWMA TTFB (`alpha = 0.3`), `max_concurrent_per_key`, pre-warm keep-alive соединений, опциональный «Турбо-дубль» (Hedged Requests).
-- **Прозрачный failover**: pre-stream повтор на другом ключе при `429/402/401/403/5xx` и сетевых ошибках; инспекция первого SSE-чанка; Per-Chunk Idle Timeout (120 с); OOM Guard 16 МиБ на запрос / 128 МиБ глобально; `http.Client.Timeout = 0`.
+- **Прозрачный failover**: pre-stream повтор на другом ключе при `429/402/401/403/400-политике-ключа/5xx` и сетевых ошибках; инспекция первого SSE-чанка; Per-Chunk Idle Timeout (120 с); OOM Guard 16 МиБ на запрос / 128 МиБ глобально; `http.Client.Timeout = 0`.
+- **Честное автообучение RPM**: `learned_rpm_limit = K-1` только для коротких 429; оконные квоты (`FreeUsageLimitError`/`GoUsageLimitError`, `Retry-After` > 60 с) RPM-лимит не снижают; «Сбросить cooldown» очищает и автообученный лимит.
 - **Конечный автомат ключа**: `ACTIVE`, `SOFT_RPM_PAUSED`, `COOLDOWN_RATE_LIMIT`, `COOLDOWN_QUOTA`, `COOLDOWN_FREE_TIER_BLOCK` (403 FreeTierError не помечает ключ как INVALID!), `COOLDOWN_TRANSIENT` (+ Circuit Breaker: 3×5xx → 5 минут), `COOLDOWN_PROXY`, `DRAINING`, `INVALID`, `DISABLED`.
 - **Сессии**: HMAC-изоляция `x-opencode-session` между аккаунтами с валидным 12-hex timestamp-префиксом (`ses_<12hex_ts><hmac>`), стабильность внутри аккаунта, синтетические ID для сторонних клиентов.
 - **dual_auth_headers**: реальный ключ одновременно в `Authorization: Bearer` и `x-api-key`; бережный проброс заголовков OpenCode; валидация `User-Agent`; `include_usage` только для `/chat/completions` (тела `/messages` и `/responses` не изменяются).
@@ -32,7 +34,7 @@
    1. Вставьте API-ключи OpenCode и выберите пул (`Go` / `Zen Free`).
    2. Выберите «Без прокси» или вставьте прокси/VLESS/AWG ссылки (ядро `sing-box` скачается автоматически при необходимости).
    3. Подтвердите изоляцию платных сессий и нажмите «Применить и начать работу» — OCPool сам найдёт `opencode.jsonc/json`, сделает бэкап и добавит провайдера `opencode-free-pool`.
-2. В OpenCode выберите модель через `/models` — платные модели `opencode/*` и `opencode-go/*` работают напрямую, бесплатные — через пул.
+2. В OpenCode выберите модель через `/models` — платные модели `opencode/*` и `opencode-go/*` работают напрямую, бесплатные — через пул (`opencode-free-pool/*`, только `*-free` модели). Встроенный пул `zen` уже настроен на рабочий эндпоинт бесплатных моделей и режим «только бесплатные модели»; при обновлении со старой версии он мигрирует автоматически.
 3. Порт по умолчанию: `18080` (занят → авто-фолбэк на свободный порт с уведомлением и пересинхронизацией baseURL).
 
 Запуск с флагами:
@@ -182,9 +184,10 @@ $env:CGO_ENABLED="0"; $env:GOOS="windows"; $env:GOARCH="amd64"; go build ./...
 Покрытие (все тесты проходят под `-race`):
 
 - `internal/crypto` — AES-GCM, DPAPI/файл, маскирование, Argon2id-бэкап, формат `ses_...` (валидный 12-hex таймстемп, сдвиг аккаунта, стабильность, отклонение случайного HMAC и старого времени).
-- `internal/storage` — CRUD пулов/аккаунтов/прокси, составной UNIQUE, настройки, batch-writer под 100 горутинами (2000 событий, 0 потерь, 0 `SQLITE_BUSY`), статистика.
-- `internal/rotator` — 5 стратегий, 15 RPM на 5 ключах × 3 RPM, изоляция сессий, FSM (429/402/403 FreeTier/401/3×5xx breaker), автообучение `K-1`, EWMA `alpha=0.3`, cross-pool fallback, истёкший cooldown → trial.
-- `internal/proxy` — pre-stream failover 429, 403 FreeTier ≠ INVALID, ошибочный первый SSE-чанк, сессии между ключами, dual-auth/UA/`include_usage` (и неизменность `/messages`, `/responses`), Per-Chunk Idle Timeout, Hedged Requests (победа быстрого ключа + отмена медленного), 15 RPM без 429, 400 без ретрая, учёт usage, 50 горутин, OOM Guard, `/health`.
+- `internal/config` — `IsFreeModelID` (`*-free`) и встроенные пулы (`zen` — `free_only` и рабочий free-эндпоинт, `go` — обычный пул).
+- `internal/storage` — CRUD пулов/аккаунтов/прокси, `free_only` (создание/обновление/чтение), миграция старой БД без колонки `free_only`, `MigrateZenPool` (legacy-URL → рабочий free-эндпоинт + `free_only`, идемпотентно, не перетирает пользовательский `free_only`), сброс `learned_rpm_limit` в `ResetCooldown`, составной UNIQUE, настройки, batch-writer под 100 горутинами (2000 событий, 0 потерь, 0 `SQLITE_BUSY`), статистика.
+- `internal/rotator` — 5 стратегий, 15 RPM на 5 ключах × 3 RPM, изоляция сессий, FSM (429/402/403 FreeTier/401/3×5xx breaker), автообучение `K-1` только для коротких 429 (оконная квота с `Retry-After` > 60 с или `FreeUsageLimitError`/`GoUsageLimitError` в теле RPM не обучает), `ClassifyBadRequest`: 400 «trains on request data» → ключевой блок, прочие 400 (даже со словами-маркерами) → `KindClient`, отключённый пул → `ErrPoolDisabled`, EWMA `alpha=0.3`, cross-pool fallback, истёкший cooldown → trial.
+- `internal/proxy` — pre-stream failover 429, 403 FreeTier ≠ INVALID, 400 политики ключа → failover (обычный 400 — без ретрая, тело целиком, в т.ч. > 64 КиБ), free-only пул (платные модели, дублирующийся/нестроковый `model`, неподдерживаемые эндпоинты, `/responses/{id}` и WS `/responses` отклоняются 400 без вызова upstream; форматы ошибок OpenAI/Anthropic; фильтрация `/models` fail-closed, сырой кэш + фильтрация при отдаче, корректный `Content-Length`), ошибочный первый SSE-чанк, сессии между ключами, dual-auth/UA/`include_usage` (и неизменность `/messages`, `/responses`), Per-Chunk Idle Timeout, Hedged Requests (победа быстрого ключа + отмена медленного), 15 RPM без 429, учёт usage, 50 горутин, OOM Guard, `/health`.
 - `internal/netstack` — wake-detector, кэш/пересборка транспортов, схемы прокси, IP-чекер с fallback.
 - `internal/singbox` — парсер всех схем (`vless`/`vmess`/`trojan`/`ss`/`hy2`/`tuic`/`wg`/`awg`/`masque`), подписки, `BuildConfig` (endpoints для WG/AWG, route, ошибка official+awg).
 - `internal/opencode` — V1/V2, сохранение комментариев JSONC, BOM, неприкосновенность встроенных `opencode`/`opencode-go`, guard, бэкапы/ротация/восстановление, diff, detect с `OPENCODE_CONFIG_DIR`, drift.

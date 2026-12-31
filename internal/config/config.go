@@ -151,6 +151,18 @@ func defaultUserDataDir() string {
 	return filepath.Join(os.TempDir(), ConfigDirName)
 }
 
+// Upstream-адреса встроенного фри-пула.
+const (
+	// LegacyZenBaseURL — прежний Zen-эндпоинт «свободных» моделей. С API-ключами
+	// он не работает: на любую -free модель отвечает 429 FreeUsageLimitError.
+	// Оставлен только для миграции старых баз.
+	LegacyZenBaseURL = "https://opencode.ai/zen/v1"
+	// FreePoolBaseURL — рабочий эндпоинт бесплатных моделей OpenCode Go
+	// (каталог OpenCode 2.3.x: бесплатные модели *-free со стоимостью 0,
+	// не расходуют квоту подписки и доступны с API-ключом).
+	FreePoolBaseURL = "https://opencode.ai/inference/go/openai/v1"
+)
+
 // PoolSeed — преднастроенный пул из коробки (ТЗ п.4.1).
 type PoolSeed struct {
 	ID           string
@@ -158,11 +170,15 @@ type PoolSeed struct {
 	UpstreamBase string
 	ProviderID   string
 	Canonical    string
+	Strategy     string
 	DefaultPool  bool
 	DualAuth     bool
+	// FreeOnly — пул пропускает только бесплатные модели (…-free) и отклоняет платные.
+	FreeOnly bool
 }
 
 // SeedPools возвращает два встроенных пула: go и zen.
+// Пул по умолчанию — zen: бесплатные модели по кругу (strict_round_robin).
 func SeedPools() []PoolSeed {
 	return []PoolSeed{
 		{
@@ -171,17 +187,20 @@ func SeedPools() []PoolSeed {
 			UpstreamBase: "https://opencode.ai/zen/go/v1",
 			ProviderID:   "opencode-free-pool",
 			Canonical:    "opencode-go",
-			DefaultPool:  true,
+			Strategy:     "burst_sticky",
+			DefaultPool:  false,
 			DualAuth:     true,
 		},
 		{
 			ID:           "zen",
 			Name:         "OpenCode Zen Free",
-			UpstreamBase: "https://opencode.ai/zen/v1",
+			UpstreamBase: FreePoolBaseURL,
 			ProviderID:   "opencode-free-pool-zen",
 			Canonical:    "opencode",
-			DefaultPool:  false,
+			Strategy:     "strict_round_robin",
+			DefaultPool:  true,
 			DualAuth:     true,
+			FreeOnly:     true,
 		},
 	}
 }

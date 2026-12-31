@@ -196,6 +196,11 @@ func (s *Server) backupImport(w http.ResponseWriter, r *http.Request) {
 		}
 		result["pools"] = result["pools"].(int) + 1
 	}
+	// Бэкап старой версии мог вернуть zen на legacy-эндпоинт — мигрируем сразу,
+	// не дожидаясь перезапуска.
+	if _, err := s.deps.Store.MigrateZenPool(ctx); err != nil {
+		errs = append(errs, "миграция zen: "+err.Error())
+	}
 
 	// Прокси.
 	newProxyIDs := make([]string, len(data.Proxies))

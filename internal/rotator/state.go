@@ -36,13 +36,15 @@ type FailureInfo struct {
 
 // ErrorMarkers из ТЗ п.4.2/4.3.
 var (
-	markersFreeTier  = []string{"FreeTierError", "free_tier_error", "FreeTierUsageError"}
+	markersFreeTier  = []string{"FreeTierError", "free_tier_error", "FreeTierUsageError", "trains on request data"}
 	markersFreeUsage = []string{"FreeUsageLimitError", "free_usage_limit"}
-	markersRate      = []string{"rate_limit_error", "rate_limit_exceeded", "RateLimitError", "too_many_requests", "requests per minute"}
-	markersQuota     = []string{"insufficient_quota", "daily_limit_exceeded", "quota_exceeded", "billing_hard_limit", "out of credits"}
-	markersInvalid   = []string{"invalid_api_key", "invalid_authentication", "unauthorized", "account_suspended", "invalid token", "authentication_error"}
-	markersWAF       = []string{"cloudflare", "cf-mitigated", "attention required", "just a moment", "challenge"}
-	markersSSEError  = []string{`"type":"error"`, `"type": "error"`, "FreeUsageLimitError", "rate_limit_error", "insufficient_quota", "overloaded_error"}
+	// markersUsageQuota — 429 оконной квоты (free/Go usage limit): это не RPM-сигнал.
+	markersUsageQuota = []string{"FreeUsageLimitError", "GoUsageLimitError", "BudgetLimitError", "usage limit reached"}
+	markersRate       = []string{"rate_limit_error", "rate_limit_exceeded", "RateLimitError", "too_many_requests", "requests per minute"}
+	markersQuota      = []string{"insufficient_quota", "daily_limit_exceeded", "quota_exceeded", "billing_hard_limit", "out of credits"}
+	markersInvalid    = []string{"invalid_api_key", "invalid_authentication", "unauthorized", "account_suspended", "invalid token", "authentication_error"}
+	markersWAF        = []string{"cloudflare", "cf-mitigated", "attention required", "just a moment", "challenge"}
+	markersSSEError   = []string{`"type":"error"`, `"type": "error"`, "FreeUsageLimitError", "rate_limit_error", "insufficient_quota", "overloaded_error"}
 )
 
 // ClassifyFailure определяет тип отказа по статусу, заголовкам и телу.
@@ -112,6 +114,26 @@ func ClassifyFailure(f FailureInfo) FailureKind {
 		return KindFreeTierBlock
 	}
 	return KindNone
+}
+
+// policyBlock400Markers — признаки блокировки ключа/организации в теле ответа 400
+// (например, запрет обучения на данных запроса у модели).
+var policyBlock400Markers = []string{"trains on request data"}
+
+// ClassifyBadRequest классифицирует ответ 400 до отдачи его клиенту.
+// По умолчанию 400 — клиентская ошибка (KindClient, ключ не штрафуется).
+// Ключевым отказом (KindFreeTierBlock → короткий cooldown и failover на другой
+// ключ) считается только явная блокировка политики организации. Произвольный
+// текст 400 (например, «model unauthorized-free not found») НИКОГДА не должен
+// переводить ключи в INVALID/cooldown.
+func ClassifyBadRequest(f FailureInfo) FailureKind {
+	if f.Status != http.StatusBadRequest {
+		return KindClient
+	}
+	if containsAny(strings.ToLower(string(f.Body)), policyBlock400Markers) {
+		return KindFreeTierBlock
+	}
+	return KindClient
 }
 
 // IsSSEErrorChunk проверяет первый SSE-чанк на маркеры ошибки (ТЗ п.18).

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,6 +57,9 @@ type BridgeConfig struct {
 	ChromePath  string // пусто — найти автоматически
 	UserDataDir string // отдельный профиль Chrome (не трогаем профиль пользователя)
 	Log         *slog.Logger
+	// OnFreshCookies вызывается, когда мост получил из браузера свежие
+	// (ротированные Google) cookies — их нужно сохранить в хранилище OCPool.
+	OnFreshCookies func(cookie string)
 }
 
 // Bridge управляет отдельным окном Chrome и через CDP (WebSocket) отправляет
@@ -187,8 +191,8 @@ func (b *Bridge) pidFile() string {
 	return filepath.Join(filepath.Dir(b.userDir), "aistudio-bridge.pid")
 }
 
-// EnsureRunning поднимает браузер (если нужно), задаёт cookies и открывает
-// Playground AI Studio. Возвращает ошибку, если вход не подтверждён.
+// EnsureRunning поднимает браузер (если нужно), открывает Playground AI Studio
+// с сессией из профиля моста или с переданными cookies и проверяет вход.
 func (b *Bridge) EnsureRunning(ctx context.Context, cookie string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -196,29 +200,88 @@ func (b *Bridge) EnsureRunning(ctx context.Context, cookie string) error {
 		b.setErr(err)
 		return err
 	}
-	if err := b.openNewChatLocked(ctx); err != nil {
-		b.setErr(err)
-		return err
-	}
-	b.appliedModel = "" // после перезагрузки страницы модель применим заново
 	b.setErr(nil)
 	return nil
 }
 
-// ensureReadyLocked гарантирует живой CDP, заданные cookies и загруженный
-// Playground AI Studio с активной веб-сессией.
+// ensureReadyLocked гарантирует живой CDP и загруженный Playground AI Studio
+// с активной веб-сессией. Сначала пробует cookies, уже сохранённые в профиле
+// моста (Google сам их ротирует), и только при неудаче инжектит переданную
+// строку cookie. После успеха экспортирует свежие cookies наружу.
 func (b *Bridge) ensureReadyLocked(ctx context.Context, cookie string) error {
 	if err := b.ensureConnLocked(ctx); err != nil {
 		return err
 	}
-	if b.appliedCookie != cookie {
+	if b.appliedCookie != "" && b.appliedCookie != cookie {
+		// Пользователь прислал новые cookies — переинжектим.
 		if err := b.setCookiesLocked(ctx, cookie); err != nil {
 			return err
 		}
 		b.appliedCookie = cookie
 		b.appliedModel = ""
 	}
-	return nil
+	err := b.openNewChatLocked(ctx)
+	if err == nil {
+		b.exportFreshCookies(ctx)
+		return nil
+	}
+	if errors.Is(err, ErrNotLoggedIn) && cookie != "" && b.appliedCookie != cookie {
+		if serr := b.setCookiesLocked(ctx, cookie); serr != nil {
+			return serr
+		}
+		b.appliedCookie = cookie
+		b.appliedModel = ""
+		if err2 := b.openNewChatLocked(ctx); err2 != nil {
+			return err2
+		}
+		b.exportFreshCookies(ctx)
+		return nil
+	}
+	return err
+}
+
+// exportFreshCookies забирает актуальные cookies веб-сессии из браузера моста
+// и отдаёт их в OnFreshCookies (сохранение в хранилище OCPool).
+func (b *Bridge) exportFreshCookies(ctx context.Context) {
+	if b.cfg.OnFreshCookies == nil {
+		return
+	}
+	raw, err := b.call(ctx, "Network.getAllCookies", map[string]any{})
+	if err != nil {
+		return
+	}
+	var res struct {
+		Cookies []struct {
+			Name    string  `json:"name"`
+			Value   string  `json:"value"`
+			Domain  string  `json:"domain"`
+			Expires float64 `json:"expires"`
+		} `json:"cookies"`
+	}
+	if json.Unmarshal(raw, &res) != nil {
+		return
+	}
+	now := float64(time.Now().Unix())
+	pairs := make([]string, 0, 24)
+	seen := map[string]bool{}
+	for _, c := range res.Cookies {
+		if c.Domain != ".google.com" || c.Name == "" || c.Value == "" {
+			continue
+		}
+		if strings.HasPrefix(c.Name, "__Host-") || seen[c.Name] {
+			continue
+		}
+		if c.Expires > 0 && c.Expires < now {
+			continue
+		}
+		seen[c.Name] = true
+		pairs = append(pairs, c.Name+"="+c.Value)
+	}
+	if len(pairs) == 0 {
+		return
+	}
+	sort.Strings(pairs)
+	b.cfg.OnFreshCookies(strings.Join(pairs, "; "))
 }
 
 // ensureConnLocked поднимает Chrome и CDP-соединение, если их ещё нет.
@@ -341,11 +404,6 @@ func (b *Bridge) Chat(ctx context.Context, cookie, model, prompt string) (string
 		b.setErr(err)
 		return "", err
 	}
-	// Свежий чат на каждый запрос.
-	if err := b.openNewChatLocked(ctx); err != nil {
-		b.setErr(err)
-		return "", err
-	}
 	if err := b.ensureModelLocked(ctx, model); err != nil {
 		b.setErr(err)
 		return "", err
@@ -421,15 +479,16 @@ func (b *Bridge) waitPageReadyLocked(ctx context.Context) error {
 		})()`)
 		if err == nil {
 			_ = json.Unmarshal([]byte(raw), &last)
+			if strings.Contains(last.URL, "accounts.google.com") {
+				// Google увёл на страницу входа — сессия недействительна.
+				b.loggedIn.Store(false)
+				return ErrNotLoggedIn
+			}
 			if last.Textarea && last.Account {
 				b.loggedIn.Store(true)
 				// Дадим Angular завершить первичную инициализацию.
 				time.Sleep(600 * time.Millisecond)
 				return nil
-			}
-			if last.Textarea && !last.Account && strings.Contains(last.URL, "accounts.google.com") {
-				b.loggedIn.Store(false)
-				return ErrNotLoggedIn
 			}
 		}
 		if time.Now().After(deadline) {

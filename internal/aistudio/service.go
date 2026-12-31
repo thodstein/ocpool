@@ -56,19 +56,37 @@ func NewService(cfg ServiceConfig) *Service {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Service{
+	s := &Service{
 		store:   cfg.Store,
 		cipher:  cfg.Cipher,
 		log:     cfg.Log,
 		dataDir: cfg.DataDir,
 		portFn:  cfg.PortFn,
 		tokenFn: cfg.TokenFn,
-		bridge: NewBridge(BridgeConfig{
-			ChromePath:  cfg.ChromePath,
-			UserDataDir: filepath.Join(cfg.DataDir, "aistudio-chrome"),
-			Log:         cfg.Log,
-		}),
-		client: &http.Client{Timeout: 30 * time.Second},
+		client:  &http.Client{Timeout: 30 * time.Second},
+	}
+	s.bridge = NewBridge(BridgeConfig{
+		ChromePath:     cfg.ChromePath,
+		UserDataDir:    filepath.Join(cfg.DataDir, "aistudio-chrome"),
+		Log:            cfg.Log,
+		OnFreshCookies: s.saveFreshCookies,
+	})
+	return s
+}
+
+// saveFreshCookies сохраняет cookies, которые браузер моста сам обновил
+// (Google ротирует __Secure-1PSIDTS и др.) — чтобы хранилище OCPool не старело.
+func (s *Service) saveFreshCookies(cookie string) {
+	if cookie == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if cur := s.Cookie(ctx); cur == cookie {
+		return
+	}
+	if err := s.saveCookie(ctx, cookie); err != nil {
+		s.log.Warn("aistudio: не удалось сохранить обновлённые cookies", "err", err)
 	}
 }
 

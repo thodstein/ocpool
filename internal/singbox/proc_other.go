@@ -1,9 +1,9 @@
-//go:build !windows
+﻿//go:build !windows
 
-// Не-Windows реализация платформенных примитивов. Job Object — уникальная
-// Windows-возможность, поэтому здесь её нет (no-op). Сам процесс sing-box
+// Не-Windows реализация платформенных примитивов: Job Object — уникальная
+// возможность Windows, поэтому здесь её нет (no-op). Сам процесс sing-box
 // запускается и останавливается в общей части (lifecycle.go) через os/exec
-// и Process.Kill; эти заглушки покрывают только job-обёртку и атрибуты запуска.
+// и Process.Kill; этот файл покрывает только job-обёртку и атрибуты запуска.
 package singbox
 
 import "os/exec"

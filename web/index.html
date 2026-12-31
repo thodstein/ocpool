@@ -453,9 +453,9 @@
             </select>
             <select class="select input-sm" style="width:auto" x-model="logFilterStatus" @change="loadLogs(true)">
               <option value="" x-text="t('all_statuses')"></option>
-              <option value="400" x-text="≥ 400"></option>
-              <option value="500" x-text="≥ 500"></option>
-              <option value="200" x-text="< 400"></option>
+              <option value="400">≥ 400</option>
+              <option value="500">≥ 500</option>
+              <option value="200">&lt; 400</option>
             </select>
             <button class="btn btn-sm" @click="livePaused = !livePaused" x-text="livePaused ? t('resume') : t('pause')"></button>
             <button class="btn btn-sm" @click="liveLines = []" x-text="t('clear')"></button>

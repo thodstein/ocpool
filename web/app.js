@@ -243,7 +243,7 @@ function app() {
     proxiesError: "",
     proxiesTesting: false,
     proxyResults: null,
-    singbox: null,
+    singbox: { installed: false, running: false, flavor: "official", version: "", last_error: "" },
     singboxFlavor: "official",
     singboxBusy: false,
     singboxInstalling: false,

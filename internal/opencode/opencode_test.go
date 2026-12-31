@@ -354,3 +354,104 @@ func TestNonDestructiveGuardRejectsForeignChanges(t *testing.T) {
 		t.Fatalf("корректный патч отклонён: %v", err)
 	}
 }
+
+func TestFixDuplicateCommas(t *testing.T) {
+	in := "{\n  \"a\": 1,\n  ,\"b\": 2,\n  \"s\": \"x,,y // , /* ,\", // коммент, ,\n  /* блок, , */\n  \"c\": 3,\n}\n"
+	out := fixDuplicateCommas(in)
+	clean := jsonc.ToJSON([]byte(out))
+	if !gjson.ValidBytes(clean) {
+		t.Fatalf("после нормализации невалидный JSONC:\n%s", out)
+	}
+	if gjson.GetBytes(clean, "a").Int() != 1 || gjson.GetBytes(clean, "b").Int() != 2 || gjson.GetBytes(clean, "c").Int() != 3 {
+		t.Fatalf("значения повреждены:\n%s", out)
+	}
+	if gjson.GetBytes(clean, "s").String() != "x,,y // , /* ," {
+		t.Fatalf("строка повреждена: %q", gjson.GetBytes(clean, "s").String())
+	}
+	if !strings.Contains(out, "// коммент, ,") || !strings.Contains(out, "/* блок, , */") {
+		t.Fatalf("комментарии повреждены:\n%s", out)
+	}
+	// Одиночная висячая запятая сохраняется.
+	if !strings.Contains(out, "\"c\": 3,\n}") {
+		t.Fatalf("висячая запятая потеряна:\n%s", out)
+	}
+}
+
+func TestTrailingCommasV1AndV2(t *testing.T) {
+	v1 := `{
+  // комментарий в V1
+  "provider": {
+    "opencode-go": {
+      "name": "Paid Go",
+      "options": { "apiKey": "sk-paid-go" },
+    },
+  },
+  "theme": "dark",
+}
+`
+	p1 := writeTemp(t, "opencode.jsonc", v1)
+	res1, err := ApplyPatch(p1, PatchOptions{BaseURL: "http://127.0.0.1:18080/pool/go/v1", APIKey: "tok", SyncModels: true, Models: []ModelInfo{{ID: "m1"}}})
+	if err != nil {
+		t.Fatalf("V1 trailing commas: %v", err)
+	}
+	if res1.Version != 1 {
+		t.Fatalf("version=%d", res1.Version)
+	}
+	raw1 := mustRead(t, p1)
+	clean1 := jsonc.ToJSON(raw1)
+	if !gjson.ValidBytes(clean1) {
+		t.Fatalf("V1 после патча невалиден:\n%s", string(raw1))
+	}
+	if !strings.Contains(string(raw1), "комментарий в V1") {
+		t.Fatal("комментарий V1 потерян")
+	}
+	if gjson.GetBytes(clean1, "provider.opencode-go.options.apiKey").String() != "sk-paid-go" {
+		t.Fatal("встроенный opencode-go повреждён")
+	}
+	if gjson.GetBytes(clean1, "provider.opencode-free-pool.options.baseURL").String() != "http://127.0.0.1:18080/pool/go/v1" {
+		t.Fatal("V1 провайдер не прописан")
+	}
+	if gjson.GetBytes(clean1, "theme").String() != "dark" {
+		t.Fatal("theme потерян")
+	}
+	// Идемпотентность на trailing-comma документе.
+	res1b, err := ApplyPatch(p1, PatchOptions{BaseURL: "http://127.0.0.1:18080/pool/go/v1", APIKey: "tok", SyncModels: true, Models: []ModelInfo{{ID: "m1"}}})
+	if err != nil {
+		t.Fatalf("повторный V1: %v", err)
+	}
+	if res1b.Changed {
+		t.Fatal("повторный патч V1 не должен менять файл")
+	}
+
+	v2 := `{
+  // комментарий в V2
+  "providers": {
+    "opencode-go": {
+      "canonical": "opencode-go",
+    },
+  },
+}
+`
+	p2 := writeTemp(t, "opencode.jsonc", v2)
+	res2, err := ApplyPatch(p2, PatchOptions{BaseURL: "http://127.0.0.1:18080/pool/go/v1", APIKey: "tok", Canonical: "opencode-go"})
+	if err != nil {
+		t.Fatalf("V2 trailing commas: %v", err)
+	}
+	if res2.Version != 2 {
+		t.Fatalf("version=%d", res2.Version)
+	}
+	raw2 := mustRead(t, p2)
+	clean2 := jsonc.ToJSON(raw2)
+	if !gjson.ValidBytes(clean2) {
+		t.Fatalf("V2 после патча невалиден:\n%s", string(raw2))
+	}
+	if gjson.GetBytes(clean2, "providers.opencode-free-pool.settings.baseURL").String() == "" {
+		t.Fatal("V2 настройки не записаны")
+	}
+	if gjson.GetBytes(clean2, "providers.opencode-go.canonical").String() != "opencode-go" {
+		t.Fatal("встроенный providers.opencode-go повреждён")
+	}
+	if !strings.Contains(string(raw2), "комментарий в V2") {
+		t.Fatal("комментарий V2 потерян")
+	}
+}

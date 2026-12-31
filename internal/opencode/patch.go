@@ -142,6 +142,89 @@ func validateJSONC(patched string) error {
 	return nil
 }
 
+// fixDuplicateCommas убирает двойные запятые вне строк и комментариев.
+// Это нужно, когда sjson вставляет новый ключ в объект, последний элемент
+// которого уже имеет висячую запятую (trailing comma, допустимую в JSONC):
+// sjson добавляет ещё одну запятую и получается ", ," — невалидный JSONC.
+// Одиночные висячие запятые и все комментарии сохраняются как есть.
+func fixDuplicateCommas(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSig := byte(0) // последний значимый символ вне строк/комментариев
+	inString := false
+	inLineComment := false
+	inBlockComment := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inLineComment {
+			b.WriteByte(c)
+			if c == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if inBlockComment {
+			b.WriteByte(c)
+			if c == '*' && i+1 < len(s) && s[i+1] == '/' {
+				b.WriteByte('/')
+				i++
+				inBlockComment = false
+			}
+			continue
+		}
+		if inString {
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(s) {
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			}
+			if c == '"' {
+				inString = false
+				lastSig = '"'
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+			b.WriteByte(c)
+		case '/':
+			if i+1 < len(s) && s[i+1] == '/' {
+				inLineComment = true
+				b.WriteByte(c)
+			} else if i+1 < len(s) && s[i+1] == '*' {
+				inBlockComment = true
+				b.WriteByte(c)
+			} else {
+				b.WriteByte(c)
+				lastSig = c
+			}
+		case ',':
+			if lastSig == ',' {
+				continue // дублирующаяся запятая — drop
+			}
+			b.WriteByte(c)
+			lastSig = ','
+		case ' ', '\t', '\r', '\n':
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+			lastSig = c
+		}
+	}
+	return b.String()
+}
+
+// sjsonSet — sjson.Set с последующей нормализацией двойных запятых (JSONC trailing commas).
+func sjsonSet(doc, path string, val any) (string, error) {
+	out, err := sjson.Set(doc, path, val)
+	if err != nil {
+		return doc, err
+	}
+	return fixDuplicateCommas(out), nil
+}
+
 // buildPatched строит новое содержимое конфига в памяти.
 func buildPatched(original string, version int, opts PatchOptions) (string, error) {
 	id := opts.providerID()
@@ -150,16 +233,16 @@ func buildPatched(original string, version int, opts PatchOptions) (string, erro
 
 	if version == 1 {
 		base := "provider." + id
-		if out, err = sjson.Set(out, base+".npm", "@ai-sdk/openai-compatible"); err != nil {
+		if out, err = sjsonSet(out, base+".npm", "@ai-sdk/openai-compatible"); err != nil {
 			return "", err
 		}
-		if out, err = sjson.Set(out, base+".name", "OCPool Free Pool"); err != nil {
+		if out, err = sjsonSet(out, base+".name", "OCPool Free Pool"); err != nil {
 			return "", err
 		}
-		if out, err = sjson.Set(out, base+".options.baseURL", opts.BaseURL); err != nil {
+		if out, err = sjsonSet(out, base+".options.baseURL", opts.BaseURL); err != nil {
 			return "", err
 		}
-		if out, err = sjson.Set(out, base+".options.apiKey", opts.APIKey); err != nil {
+		if out, err = sjsonSet(out, base+".options.apiKey", opts.APIKey); err != nil {
 			return "", err
 		}
 		if opts.SyncModels && len(opts.Models) > 0 {
@@ -171,7 +254,7 @@ func buildPatched(original string, version int, opts PatchOptions) (string, erro
 				}
 				models[m.ID] = map[string]any{"name": name}
 			}
-			if out, err = sjson.Set(out, base+".models", models); err != nil {
+			if out, err = sjsonSet(out, base+".models", models); err != nil {
 				return "", err
 			}
 		}
@@ -180,13 +263,13 @@ func buildPatched(original string, version int, opts PatchOptions) (string, erro
 
 	// V2: providers.<id>.canonical + settings.{baseURL,apiKey}.
 	base := "providers." + id
-	if out, err = sjson.Set(out, base+".canonical", opts.canonical()); err != nil {
+	if out, err = sjsonSet(out, base+".canonical", opts.canonical()); err != nil {
 		return "", err
 	}
-	if out, err = sjson.Set(out, base+".settings.baseURL", opts.BaseURL); err != nil {
+	if out, err = sjsonSet(out, base+".settings.baseURL", opts.BaseURL); err != nil {
 		return "", err
 	}
-	if out, err = sjson.Set(out, base+".settings.apiKey", opts.APIKey); err != nil {
+	if out, err = sjsonSet(out, base+".settings.apiKey", opts.APIKey); err != nil {
 		return "", err
 	}
 	// Модели V2 не перезаписываем без явной синхронизации (правило каталога).
@@ -199,7 +282,7 @@ func buildPatched(original string, version int, opts PatchOptions) (string, erro
 			}
 			models[m.ID] = map[string]any{"name": name}
 		}
-		if out, err = sjson.Set(out, base+".models", models); err != nil {
+		if out, err = sjsonSet(out, base+".models", models); err != nil {
 			return "", err
 		}
 	}
@@ -270,6 +353,7 @@ func RemoveProvider(path, providerID string) (*PatchResult, error) {
 			if err != nil {
 				return nil, fmt.Errorf("удаление %s: %w", p, err)
 			}
+			patched = fixDuplicateCommas(patched)
 		}
 	}
 	if err := validateJSONC(patched); err != nil {

@@ -6,8 +6,16 @@ const I18N = {
     tagline: "пул бесплатных ключей",
     nav_main: "Основная навигация",
     nav_dashboard: "Дашборд", nav_accounts: "Аккаунты", nav_proxies: "Прокси и IP",
-    nav_sources: "Источники (роутер)",
+    nav_studio: "AI Studio", nav_sources: "Источники (роутер)",
     nav_opencode: "Интеграция OpenCode", nav_logs: "Живые логи", nav_settings: "Настройки",
+    studio: "AI Studio — чат с бесплатными моделями",
+    studio_hint: "Встроенный чат: запросы идут через пул по умолчанию с ротацией ключей/источников и автоматическим переключением.",
+    studio_model: "Модель", studio_send: "Отправить", studio_clear: "Очистить",
+    studio_placeholder: "Напиши сообщение… (Ctrl+Enter — отправить)",
+    studio_empty: "Выбери модель и напиши сообщение — ответит бесплатный пул OCPool.",
+    studio_thinking: "Модель думает…", studio_reasoning: "Размышления модели",
+    studio_no_models: "Нет доступных моделей — проверь пул и источники на странице «Источники (роутер)».",
+    you: "Вы",
     version: "Версия", status_online: "сервис работает", status_offline: "сервис недоступен",
     update_check: "Проверить обновления", update_now: "Обновить сейчас (1 клик)",
     update_available: "Доступно обновление", update_available_hint: "Скачивание с проверкой SHA256 и безопасной заменой exe.",
@@ -109,8 +117,16 @@ const I18N = {
     tagline: "free key pool",
     nav_main: "Main navigation",
     nav_dashboard: "Dashboard", nav_accounts: "Accounts", nav_proxies: "Proxies & IP",
-    nav_sources: "Sources (router)",
+    nav_studio: "AI Studio", nav_sources: "Sources (router)",
     nav_opencode: "OpenCode integration", nav_logs: "Live logs", nav_settings: "Settings",
+    studio: "AI Studio — chat with free models",
+    studio_hint: "Built-in chat: requests go through the default pool with key/source rotation and automatic switching.",
+    studio_model: "Model", studio_send: "Send", studio_clear: "Clear",
+    studio_placeholder: "Type a message… (Ctrl+Enter to send)",
+    studio_empty: "Pick a model, type a message — the OCPool free pool will answer.",
+    studio_thinking: "Model is thinking…", studio_reasoning: "Model reasoning",
+    studio_no_models: "No models available — check the pool and sources on the Sources (router) page.",
+    you: "You",
     version: "Version", status_online: "service online", status_offline: "service offline",
     update_check: "Check for updates", update_now: "Update now (1 click)",
     update_available: "Update available", update_available_hint: "Download with SHA256 verification and safe exe replacement.",
@@ -233,6 +249,7 @@ function app() {
 
     navItems: [
       { id: "dashboard", key: "nav_dashboard", nav: "nav_dashboard", icon: ICONS.dashboard },
+      { id: "studio", key: "nav_studio", nav: "nav_studio", icon: ICONS.opencode },
       { id: "accounts", key: "nav_accounts", nav: "nav_accounts", icon: ICONS.accounts },
       { id: "proxies", key: "nav_proxies", nav: "nav_proxies", icon: ICONS.proxies },
       { id: "sources", key: "nav_sources", nav: "nav_sources", icon: ICONS.proxies },
@@ -256,6 +273,7 @@ function app() {
     proxyResults: null,
     sources: [],
     sourcesError: "",
+    studio: { models: [], model: "", messages: [], input: "", busy: false, error: "", poolName: "" },
     singbox: { installed: false, running: false, flavor: "official", version: "", last_error: "" },
     singboxFlavor: "official",
     singboxBusy: false,
@@ -340,6 +358,7 @@ function app() {
         this.loadAccounts(),
         this.loadProxies(),
         this.loadSources(),
+        this.loadStudio(),
         this.loadSingbox(),
       ]);
       this.syncPoolControls();
@@ -545,6 +564,7 @@ function app() {
         else if (section === "accounts") { await Promise.all([this.loadAccounts(), this.loadProxies()]); }
         else if (section === "proxies") { await Promise.all([this.loadProxies(), this.loadSingbox()]); }
         else if (section === "sources") { await this.loadSources(); }
+        else if (section === "studio") { await this.loadStudio(); }
         else if (section === "opencode") { if (!this.opencode.detect) await this.detectOpencode(); }
         else if (section === "logs") { await this.loadLogs(true); }
         else if (section === "settings") { await this.loadSettings(false); }
@@ -930,6 +950,61 @@ function app() {
 
     sourceModels(s) {
       return Object.keys((s && s.model_map) || {});
+    },
+
+    // ---------- AI Studio (встроенный чат) ----------
+    async loadStudio() {
+      try {
+        const res = await this.api("/playground/models");
+        this.studio.models = (res && res.models) || [];
+        this.studio.poolName = (res && res.pool_name) || "";
+        if (!this.studio.model || !this.studio.models.includes(this.studio.model)) {
+          this.studio.model = this.studio.models[0] || "";
+        }
+        this.studio.error = "";
+      } catch (e) {
+        this.studio.error = e.message;
+      }
+    },
+
+    clearStudio() {
+      if (this.studio.busy) return;
+      this.studio.messages = [];
+      this.studio.error = "";
+    },
+
+    async sendStudio() {
+      const text = String(this.studio.input || "").trim();
+      if (!text || this.studio.busy) return;
+      if (!this.studio.model) { this.studio.error = this.t("studio_no_models"); return; }
+      const history = [];
+      for (const m of this.studio.messages) {
+        if (m.role === "user" || m.role === "assistant") {
+          if (m.content) history.push({ role: m.role, content: m.content });
+        }
+      }
+      history.push({ role: "user", content: text });
+      this.studio.messages.push({ role: "user", content: text });
+      this.studio.input = "";
+      this.studio.busy = true;
+      this.studio.error = "";
+      try {
+        const res = await this.api("/playground/chat", {
+          method: "POST",
+          body: { model: this.studio.model, messages: history },
+        });
+        this.studio.messages.push({
+          role: "assistant",
+          content: res.content || "",
+          reasoning: res.reasoning || "",
+          model: res.raw_model || this.studio.model,
+          elapsed: res.elapsed_ms || 0,
+        });
+      } catch (e) {
+        this.studio.error = e.message;
+      } finally {
+        this.studio.busy = false;
+      }
     },
 
     // ---------- sing-box ----------

@@ -245,6 +245,53 @@
         </div>
       </section>
 
+      <!-- ===== AI STUDIO (встроенный чат) ===== -->
+      <section x-show="section === 'studio'" class="space-y-4">
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="font-bold" x-text="t('studio')"></h2>
+          <span class="badge badge-muted" x-show="studio.poolName" x-text="studio.poolName"></span>
+          <div class="ml-auto flex gap-2 flex-wrap items-center">
+            <label class="text-xs muted" for="studio-model" x-text="t('studio_model')"></label>
+            <select id="studio-model" class="select input-sm" style="width:auto" x-model="studio.model" :disabled="studio.busy">
+              <template x-for="m in studio.models" :key="m">
+                <option :value="m" x-text="m"></option>
+              </template>
+            </select>
+            <button class="btn btn-sm" @click="clearStudio()" :disabled="studio.busy || !studio.messages.length" x-text="t('studio_clear')"></button>
+          </div>
+        </div>
+        <div class="text-xs muted" x-text="t('studio_hint')"></div>
+        <div x-show="studio.error" class="banner banner-err"><span x-text="studio.error"></span></div>
+
+        <div class="card p-4 space-y-3" style="min-height:260px">
+          <div x-show="!studio.messages.length" class="empty" x-text="studio.models.length ? t('studio_empty') : t('studio_no_models')"></div>
+          <template x-for="(m, i) in studio.messages" :key="i">
+            <div class="flex" :class="m.role === 'user' ? 'justify-end' : 'justify-start'">
+              <div class="rounded-lg px-3 py-2 text-sm" style="max-width:85%" :style="m.role === 'user' ? 'background:var(--surface-3)' : 'background:var(--surface-2)'">
+                <div class="text-[11px] muted mb-1" x-text="m.role === 'user' ? t('you') : ((m.model || '') + (m.elapsed ? ' · ' + m.elapsed + ' ms' : ''))"></div>
+                <template x-if="m.reasoning">
+                  <details class="mb-1">
+                    <summary class="text-[11px] muted cursor-pointer" x-text="t('studio_reasoning')"></summary>
+                    <div class="text-[11px] muted whitespace-pre-wrap" x-text="m.reasoning"></div>
+                  </details>
+                </template>
+                <div class="whitespace-pre-wrap break-words" x-text="m.content"></div>
+              </div>
+            </div>
+          </template>
+          <div x-show="studio.busy" class="flex items-center gap-2 text-xs muted">
+            <span class="spinner"></span><span x-text="t('studio_thinking')"></span>
+          </div>
+        </div>
+
+        <div class="card p-3 flex items-end gap-2">
+          <textarea class="input" rows="2" style="flex:1;resize:vertical" x-model="studio.input"
+            :placeholder="t('studio_placeholder')" :disabled="studio.busy"
+            @keydown.ctrl.enter.prevent="sendStudio()" @keydown.meta.enter.prevent="sendStudio()"></textarea>
+          <button class="btn btn-primary" @click="sendStudio()" :disabled="studio.busy || !studio.input.trim()" x-text="studio.busy ? t('studio_thinking') : t('studio_send')"></button>
+        </div>
+      </section>
+
       <!-- ===== ACCOUNTS ===== -->
       <section x-show="section === 'accounts'" class="space-y-4">
         <div class="flex flex-wrap items-center gap-2">

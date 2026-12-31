@@ -59,6 +59,10 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+p+"/opencode/sync", s.opencodeSync)
 	mux.HandleFunc("POST "+p+"/opencode/rollback", s.opencodeRollback)
 
+	// AI Studio (встроенный чат с моделями пула по умолчанию).
+	mux.HandleFunc("GET "+p+"/playground/models", s.playgroundModels)
+	mux.HandleFunc("POST "+p+"/playground/chat", s.playgroundChat)
+
 	// Логи и SSE.
 	mux.HandleFunc("GET "+p+"/logs", s.listLogs)
 	mux.HandleFunc("GET "+p+"/logs/stream", s.streamLogs)

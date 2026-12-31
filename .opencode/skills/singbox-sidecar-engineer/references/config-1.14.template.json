@@ -1,0 +1,133 @@
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "local",
+        "tag": "dns-local"
+      }
+    ],
+    "strategy": "prefer_ipv4"
+  },
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "mixed-in-1",
+      "listen": "127.0.0.1",
+      "listen_port": 20801
+    },
+    {
+      "type": "mixed",
+      "tag": "mixed-in-2",
+      "listen": "127.0.0.1",
+      "listen_port": 20802
+    },
+    {
+      "type": "mixed",
+      "tag": "mixed-in-3",
+      "listen": "127.0.0.1",
+      "listen_port": 20803
+    }
+  ],
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "wg-endpoint-3",
+      "name": "ocpoolwg3",
+      "mtu": 1420,
+      "address": ["10.8.0.2/32"],
+      "private_key": "mDthN+AL3i09FSvDB0ixVplD0u3HiN2qZbifAPDsU24=",
+      "peers": [
+        {
+          "address": "wg.example.com",
+          "port": 51820,
+          "public_key": "+ee4zXNtRbCjjS17fDDngVZkmv/jr0UUI7mtZ0BDnDE=",
+          "allowed_ips": ["0.0.0.0/0"],
+          "persistent_keepalive_interval": 25
+        }
+      ]
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-reality-ws-1",
+      "server": "reality1.example.com",
+      "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000001",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.microsoft.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "63R9Pe3wJDe5KHQNvbpBnV45Ecg082A6_t2iOvW_u3g",
+          "short_id": "0123456789abcdef"
+        },
+        "record_fragment": true
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/ws",
+        "headers": {
+          "Host": "reality1.example.com"
+        }
+      }
+    },
+    {
+      "type": "vless",
+      "tag": "vless-reality-grpc-2",
+      "server": "reality2.example.com",
+      "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000002",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.apple.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "firefox"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "63R9Pe3wJDe5KHQNvbpBnV45Ecg082A6_t2iOvW_u3g",
+          "short_id": "0123456789abcdef"
+        }
+      },
+      "transport": {
+        "type": "grpc",
+        "service_name": "ocpool-grpc"
+      }
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "default_domain_resolver": "dns-local",
+    "rules": [
+      {
+        "inbound": ["mixed-in-1"],
+        "outbound": "vless-reality-ws-1"
+      },
+      {
+        "inbound": ["mixed-in-2"],
+        "outbound": "vless-reality-grpc-2"
+      },
+      {
+        "inbound": ["mixed-in-3"],
+        "outbound": "wg-endpoint-3"
+      }
+    ],
+    "final": "direct",
+    "auto_detect_interface": true
+  }
+}

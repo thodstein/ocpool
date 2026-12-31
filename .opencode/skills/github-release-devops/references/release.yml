@@ -1,0 +1,195 @@
+# OCPool release pipeline — эталон для .github/workflows/release.yml.
+#
+# Триггеры:
+#   1) push тега v* (v1.0.0, v1.0.1, ...) — сборка и публикация Release;
+#   2) workflow_dispatch с кнопки Actions — ручной запуск с параметрами.
+#
+# ВАЖНО: workflow становится полностью рабочим в Фазе 6, когда появляются
+# cmd/ocpool/main.go и cmd/ocpool/winres/winres.json. Шаг go-winres безопасно
+# пропускается, если winres.json ещё не создан.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Версия SemVer с префиксом v (например v1.0.0)"
+        required: true
+        type: string
+      publish_release:
+        description: "Опубликовать GitHub Release (иначе только артефакты)"
+        required: false
+        type: boolean
+        default: true
+      prerelease:
+        description: "Пометить релиз как pre-release"
+        required: false
+        type: boolean
+        default: false
+
+# Публикация релизов и загрузка ассетов требуют прав на запись содержимого.
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout (полная история для changelog и тегов)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go (версия из go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install go-winres (pin v0.3.3)
+        run: go install github.com/tc-hib/go-winres@v0.3.3
+
+      - name: go vet
+        run: go vet ./...
+
+      # Race-детектору нужен cgo/gcc; на ubuntu-latest gcc предустановлен.
+      - name: go test -race
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./...
+
+      - name: Generate Windows PE resources (icon + Version Info)
+        if: hashFiles('cmd/ocpool/winres/winres.json') != ''
+        working-directory: cmd/ocpool
+        run: go-winres make
+
+      - name: Resolve version and build metadata
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            V="${{ inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME}"
+          fi
+          if ! [[ "$V" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Некорректная версия SemVer: '$V' (ожидается v1.2.3)"
+            exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: $V"
+
+      - name: Build Windows binaries (GUI + console, pure Go)
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+          VERSION: ${{ steps.ver.outputs.version }}
+          COMMIT: ${{ github.sha }}
+          BUILD_DATE: ${{ steps.ver.outputs.build_date }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          COMMON="-X ocpool/internal/version.Version=${VERSION} \
+            -X ocpool/internal/version.Commit=${COMMIT} \
+            -X ocpool/internal/version.BuildDate=${BUILD_DATE} \
+            -X ocpool/internal/updater.DefaultRepo=${REPO}"
+          # GUI-бинарник: без консольного окна (-H=windowsgui).
+          go build -trimpath -ldflags "-s -w -H=windowsgui ${COMMON}" \
+            -o dist/ocpool-windows-amd64.exe ./cmd/ocpool
+          # Console-бинарник для отладки: тот же код, но с консолью.
+          go build -trimpath -ldflags "-s -w ${COMMON}" \
+            -o dist/ocpool-windows-amd64-console.exe ./cmd/ocpool
+          ls -lh dist
+
+      - name: Generate checksums.txt (SHA256, формат <hash>  <filename>)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum ocpool-windows-amd64.exe ocpool-windows-amd64-console.exe > checksums.txt
+          cat checksums.txt
+
+      - name: Build Russian changelog
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          PREV="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          {
+            echo "## OCPool ${VERSION}"
+            echo
+            echo "Автономный локальный ротатор аккаунтов и прокси для OpenCode. Сборка Windows amd64 (pure Go, CGO_ENABLED=0)."
+            echo
+            echo "### Что нового"
+            if [ -n "${PREV}" ]; then
+              git log --pretty=format:'- %s' "${PREV}..HEAD"
+            else
+              git log --pretty=format:'- %s' -n 30
+            fi
+            echo
+            echo
+            echo "### Файлы релиза"
+            echo "- \`ocpool-windows-amd64.exe\` — GUI-бинарник (без консоли)."
+            echo "- \`ocpool-windows-amd64-console.exe\` — отладочный console-бинарник."
+            echo "- \`checksums.txt\` — SHA256 обоих файлов."
+            echo
+            echo "### Проверка целостности (PowerShell)"
+            echo '```powershell'
+            echo 'Get-FileHash .\ocpool-windows-amd64.exe -Algorithm SHA256'
+            echo '```'
+            echo
+            echo "Контрольные суммы:"
+            echo '```'
+            cat dist/checksums.txt
+            echo '```'
+          } > dist/RELEASE_NOTES.md
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocpool-windows-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release (или обновить ассеты существующего)
+        if: github.event_name == 'push' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          PRERELEASE_FLAG=""
+          if [ "${INPUT_PRERELEASE}" = "true" ] || [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          ASSETS=(
+            dist/ocpool-windows-amd64.exe
+            dist/ocpool-windows-amd64-console.exe
+            dist/checksums.txt
+          )
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            echo "Release ${VERSION} существует — обновляю ассеты (--clobber)."
+            gh release upload "${VERSION}" "${ASSETS[@]}" --clobber
+          else
+            echo "Создаю release ${VERSION}."
+            gh release create "${VERSION}" "${ASSETS[@]}" \
+              --title "OCPool ${VERSION}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --target "${GITHUB_SHA}" \
+              ${PRERELEASE_FLAG}
+          fi
+          echo "Release URL: $(gh release view "${VERSION}" --json url --jq .url)"

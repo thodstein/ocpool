@@ -1,0 +1,111 @@
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "local",
+        "tag": "dns-local"
+      }
+    ],
+    "strategy": "prefer_ipv4"
+  },
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "mixed-awg-1",
+      "listen": "127.0.0.1",
+      "listen_port": 20810
+    },
+    {
+      "type": "mixed",
+      "tag": "mixed-xhttp-1",
+      "listen": "127.0.0.1",
+      "listen_port": 20811
+    }
+  ],
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "awg-endpoint-1",
+      "name": "ocpoolawg1",
+      "mtu": 1420,
+      "address": ["10.9.0.2/32"],
+      "private_key": "mDthN+AL3i09FSvDB0ixVplD0u3HiN2qZbifAPDsU24=",
+      "peers": [
+        {
+          "address": "awg.example.com",
+          "port": 54567,
+          "public_key": "+ee4zXNtRbCjjS17fDDngVZkmv/jr0UUI7mtZ0BDnDE=",
+          "allowed_ips": ["0.0.0.0/0"],
+          "persistent_keepalive_interval": 25
+        }
+      ],
+      "jc": 4,
+      "jmin": 50,
+      "jmax": 1000,
+      "s1": 30,
+      "s2": 32,
+      "h1": 12345,
+      "h2": 23456,
+      "h3": 34567,
+      "h4": 45678,
+      "i1": "",
+      "i2": "",
+      "i3": "",
+      "i4": "",
+      "i5": ""
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-reality-xhttp-1",
+      "server": "xhttp.example.com",
+      "server_port": 443,
+      "uuid": "00000000-0000-4000-8000-000000000010",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.microsoft.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "63R9Pe3wJDe5KHQNvbpBnV45Ecg082A6_t2iOvW_u3g",
+          "short_id": "0123456789abcdef"
+        },
+        "record_fragment": true
+      },
+      "transport": {
+        "type": "xhttp",
+        "path": "/xhttp",
+        "host": "xhttp.example.com",
+        "mode": "auto"
+      }
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "default_domain_resolver": "dns-local",
+    "rules": [
+      {
+        "inbound": ["mixed-awg-1"],
+        "outbound": "awg-endpoint-1"
+      },
+      {
+        "inbound": ["mixed-xhttp-1"],
+        "outbound": "vless-reality-xhttp-1"
+      }
+    ],
+    "final": "direct",
+    "auto_detect_interface": true
+  }
+}

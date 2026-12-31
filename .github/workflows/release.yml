@@ -1,0 +1,158 @@
+name: Build & Release OCPool
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Версия релиза (например v1.0.1). Пусто = авто (из тега или v1.0.0-dev.<run>)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Опубликовать на вкладке Releases"
+        type: boolean
+        default: true
+      prerelease:
+        description: "Пометить как pre-release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ocpool-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          fi
+          if [ -z "$VERSION" ]; then
+            VERSION="v1.0.0-dev.${GITHUB_RUN_NUMBER}"
+          fi
+          VERSION="${VERSION#v}"
+          VERSION="v${VERSION}"
+          NUM="${VERSION#v}"
+          NUM="$(echo "$NUM" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/').0"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "vernum=${NUM}" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VERSION} (${NUM})"
+
+      - name: go vet ./...
+        run: go vet ./...
+
+      - name: go test -race ./...
+        run: go test -race -count=1 ./...
+
+      - name: Install go-winres
+        run: go install github.com/tc-hib/go-winres@latest
+
+      - name: Generate icon and Windows PE resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./tools/genicon
+          "$(go env GOPATH)/bin/go-winres" make \
+            --in cmd/ocpool/winres/winres.json \
+            --out cmd/ocpool/rsrc \
+            --arch amd64 \
+            --product-version "${{ steps.ver.outputs.vernum }}" \
+            --file-version "${{ steps.ver.outputs.vernum }}"
+          ls -la cmd/ocpool/*.syso
+
+      - name: Build Windows binaries (CGO_ENABLED=0)
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          LD="-s -w -X ocpool/internal/version.Version=${{ steps.ver.outputs.version }} -X ocpool/internal/version.Commit=${{ github.sha }} -X ocpool/internal/version.BuildDate=${{ steps.ver.outputs.date }} -X ocpool/internal/updater.DefaultRepo=${{ github.repository }}"
+          go build -trimpath -ldflags "$LD -H=windowsgui" -o dist/ocpool-windows-amd64.exe ./cmd/ocpool
+          go build -trimpath -ldflags "$LD" -o dist/ocpool-windows-amd64-console.exe ./cmd/ocpool
+          file dist/ocpool-windows-amd64.exe dist/ocpool-windows-amd64-console.exe || true
+          ls -la dist
+
+      - name: Generate checksums.txt (SHA256)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum ocpool-windows-amd64.exe ocpool-windows-amd64-console.exe > checksums.txt
+          cat checksums.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocpool-${{ steps.ver.outputs.version }}
+          path: |
+            dist/ocpool-windows-amd64.exe
+            dist/ocpool-windows-amd64-console.exe
+            dist/checksums.txt
+          if-no-files-found: error
+
+      - name: Build release notes (RU)
+        if: ${{ github.ref_type == 'tag' || inputs.publish_release }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.ver.outputs.version }}"
+          PREV="$(git describe --tags --abbrev=0 "${VERSION}^" 2>/dev/null || true)"
+          RANGE="${VERSION}"
+          if [ -n "$PREV" ]; then RANGE="${PREV}..${VERSION}"; fi
+          {
+            echo "## OCPool ${VERSION}"
+            echo ""
+            echo "### Что изменилось"
+            git log --no-merges --pretty=format:"- %s" "$RANGE" || echo "- Сборка ${VERSION}"
+            echo ""
+            echo ""
+            echo "### Артефакты"
+            echo "- \`ocpool-windows-amd64.exe\` — GUI-сборка (CGO_ENABLED=0, -trimpath, -H=windowsgui, иконка и Version Info через go-winres)"
+            echo "- \`ocpool-windows-amd64-console.exe\` — отладочная консольная сборка"
+            echo "- \`checksums.txt\` — контрольные суммы SHA256"
+            echo ""
+            echo "### Обновление в 1 клик"
+            echo "Кнопка «Проверить обновления» / «Обновить сейчас» в Web UI или в меню системного трея: скачивание ассета, строгая проверка SHA256 по \`checksums.txt\` и безопасная замена \`ocpool.exe\`."
+          } > dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        if: ${{ github.ref_type == 'tag' || inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.version }}
+          name: OCPool ${{ steps.ver.outputs.version }}
+          body_path: dist/RELEASE_NOTES.md
+          prerelease: ${{ inputs.prerelease || false }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/ocpool-windows-amd64.exe
+            dist/ocpool-windows-amd64-console.exe
+            dist/checksums.txt

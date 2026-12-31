@@ -1,0 +1,46 @@
+# OCPool .gitignore
+# Сборочные артефакты
+/dist/
+/bin/
+*.exe
+*.exe~
+*.old
+*.syso
+*.zip
+*.tar.gz
+
+# Данные и секреты
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.key
+*.dpapi
+*.env
+.env
+.env.*
+*.ocpool-backup
+
+# Логи
+*.log
+/logs/
+
+# Временные файлы
+*.tmp
+*.bak
+*.ocpool.bak.*
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Локальные настройки IDE/ОС
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Временные файлы агента
+/.tmp/

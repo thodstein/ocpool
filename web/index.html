@@ -369,6 +369,63 @@
         </div>
       </section>
 
+      <!-- ===== SOURCES (router) ===== -->
+      <section x-show="section === 'sources'" class="space-y-4">
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="font-bold" x-text="t('sources')"></h2>
+          <select class="select input-sm" style="width:auto" :value="poolId" @change="poolId = $event.target.value; loadSources()" :aria-label="t('pool')">
+            <template x-for="p in pools" :key="p.id">
+              <option :value="p.id" x-text="p.name + (p.is_default ? ' ★' : '')"></option>
+            </template>
+          </select>
+          <button class="btn btn-sm ml-auto" @click="loadSources()" x-text="t('refresh')"></button>
+        </div>
+        <div class="text-xs muted" x-text="t('sources_hint')"></div>
+        <div x-show="sourcesError" class="banner banner-err"><span x-text="sourcesError"></span></div>
+        <div class="card">
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr>
+                <th x-text="t('name')"></th>
+                <th x-text="t('src_priority')"></th>
+                <th x-text="t('src_models')"></th>
+                <th x-text="t('status')"></th>
+                <th class="text-right" x-text="t('actions')"></th>
+              </tr></thead>
+              <tbody>
+                <template x-for="s in sources" :key="s.id">
+                  <tr>
+                    <td>
+                      <div class="font-semibold" x-text="s.name"></div>
+                      <div class="mono text-[11px] muted truncate" style="max-width:260px" x-text="s.base_url"></div>
+                      <div class="text-[11px] muted" x-show="s.api_key_mask" x-text="s.api_key_mask"></div>
+                    </td>
+                    <td class="tabular text-xs" x-text="s.priority"></td>
+                    <td>
+                      <div class="flex flex-wrap gap-1">
+                        <template x-for="m in sourceModels(s)" :key="m">
+                          <span class="badge badge-muted mono" x-text="m"></span>
+                        </template>
+                      </div>
+                      <div class="text-[11px] muted mt-1" x-show="s.last_error" x-text="s.last_error"></div>
+                    </td>
+                    <td>
+                      <span class="badge" :class="!s.enabled ? 'badge-muted' : (s.state === 'ACTIVE' ? 'badge-ok' : (s.state === 'INVALID' ? 'badge-err' : 'badge-warn'))" x-text="s.enabled ? t('state_' + s.state) : t('src_disabled')"></span>
+                      <div class="tabular text-[11px] muted" x-show="cooldownLeft(s) > 0" x-text="fmtDuration(cooldownLeft(s))"></div>
+                    </td>
+                    <td class="text-right whitespace-nowrap">
+                      <button class="btn btn-sm" @click="toggleSource(s)" x-text="s.enabled ? t('disable') : t('enable')"></button>
+                      <button class="btn btn-sm" @click="resetSource(s)" x-text="t('reset')"></button>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
+          <div x-show="!sources.length" class="empty" x-text="t('no_sources')"></div>
+        </div>
+      </section>
+
       <!-- ===== OPENCODE ===== -->
       <section x-show="section === 'opencode'" class="space-y-4">
         <div class="card p-4 space-y-3">

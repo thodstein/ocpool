@@ -6,6 +6,7 @@ const I18N = {
     tagline: "пул бесплатных ключей",
     nav_main: "Основная навигация",
     nav_dashboard: "Дашборд", nav_accounts: "Аккаунты", nav_proxies: "Прокси и IP",
+    nav_sources: "Источники (роутер)",
     nav_opencode: "Интеграция OpenCode", nav_logs: "Живые логи", nav_settings: "Настройки",
     version: "Версия", status_online: "сервис работает", status_offline: "сервис недоступен",
     update_check: "Проверить обновления", update_now: "Обновить сейчас (1 клик)",
@@ -37,6 +38,10 @@ const I18N = {
     strategy_strict_round_robin: "strict_round_robin — жёсткий круг", strategy_least_used: "least_used — наименьшая нагрузка",
     strategy_weighted_cycle: "weighted_cycle — взвешенный круг",
     proxies: "Прокси и IP", checking: "Проверка…", test_all: "Проверить все", add_proxy: "Добавить прокси",
+    sources: "Источники пула (мульти-роутер)", src_priority: "Приоритет", src_models: "Модели",
+    src_reset: "Сбросить cooldown", src_disabled: "выключен", disable: "Выключить",
+    sources_hint: "Если у пула есть источники — он работает как мульти-роутер: модели берутся из карт источников, при отказе или лимите запрос автоматически переключается на следующий источник.",
+    no_sources: "У этого пула нет источников — это обычный пул ключей.",
     duplicate_ip_warn: "Несколько прокси выходят с одного внешнего IP — это снижает эффективность обхода RPM",
     name: "Имя", protocol: "Протокол", external_ip: "Внешний IP", country: "Страна", latency: "Задержка",
     status: "Статус", port: "Порт", no_proxies: "Прокси не добавлены. Работает прямое подключение (direct).",
@@ -104,6 +109,7 @@ const I18N = {
     tagline: "free key pool",
     nav_main: "Main navigation",
     nav_dashboard: "Dashboard", nav_accounts: "Accounts", nav_proxies: "Proxies & IP",
+    nav_sources: "Sources (router)",
     nav_opencode: "OpenCode integration", nav_logs: "Live logs", nav_settings: "Settings",
     version: "Version", status_online: "service online", status_offline: "service offline",
     update_check: "Check for updates", update_now: "Update now (1 click)",
@@ -135,6 +141,10 @@ const I18N = {
     strategy_strict_round_robin: "strict_round_robin — strict circle", strategy_least_used: "least_used — least loaded",
     strategy_weighted_cycle: "weighted_cycle — weighted cycle",
     proxies: "Proxies & IP", checking: "Checking…", test_all: "Test all", add_proxy: "Add proxy",
+    sources: "Pool sources (multi-router)", src_priority: "Priority", src_models: "Models",
+    src_reset: "Reset cooldown", src_disabled: "disabled", disable: "Disable",
+    sources_hint: "A pool with sources works as a multi-router: models come from the source model maps, and requests automatically switch to the next source on failure or limit.",
+    no_sources: "This pool has no sources — it is a regular key pool.",
     duplicate_ip_warn: "Several proxies share the same external IP — this weakens RPM-bypass efficiency",
     name: "Name", protocol: "Protocol", external_ip: "External IP", country: "Country", latency: "Latency",
     status: "Status", port: "Port", no_proxies: "No proxies added. Direct connection is used.",
@@ -225,6 +235,7 @@ function app() {
       { id: "dashboard", key: "nav_dashboard", nav: "nav_dashboard", icon: ICONS.dashboard },
       { id: "accounts", key: "nav_accounts", nav: "nav_accounts", icon: ICONS.accounts },
       { id: "proxies", key: "nav_proxies", nav: "nav_proxies", icon: ICONS.proxies },
+      { id: "sources", key: "nav_sources", nav: "nav_sources", icon: ICONS.proxies },
       { id: "opencode", key: "nav_opencode", nav: "nav_opencode", icon: ICONS.opencode },
       { id: "logs", key: "nav_logs", nav: "nav_logs", icon: ICONS.logs },
       { id: "settings", key: "nav_settings", nav: "nav_settings", icon: ICONS.settings },
@@ -243,6 +254,8 @@ function app() {
     proxiesError: "",
     proxiesTesting: false,
     proxyResults: null,
+    sources: [],
+    sourcesError: "",
     singbox: { installed: false, running: false, flavor: "official", version: "", last_error: "" },
     singboxFlavor: "official",
     singboxBusy: false,
@@ -326,6 +339,7 @@ function app() {
         this.loadDashboard(),
         this.loadAccounts(),
         this.loadProxies(),
+        this.loadSources(),
         this.loadSingbox(),
       ]);
       this.syncPoolControls();
@@ -530,6 +544,7 @@ function app() {
         if (section === "dashboard") { await Promise.all([this.loadDashboard(), this.loadAccounts(), this.loadPools()]); }
         else if (section === "accounts") { await Promise.all([this.loadAccounts(), this.loadProxies()]); }
         else if (section === "proxies") { await Promise.all([this.loadProxies(), this.loadSingbox()]); }
+        else if (section === "sources") { await this.loadSources(); }
         else if (section === "opencode") { if (!this.opencode.detect) await this.detectOpencode(); }
         else if (section === "logs") { await this.loadLogs(true); }
         else if (section === "settings") { await this.loadSettings(false); }
@@ -885,6 +900,36 @@ function app() {
         this.toast(this.t("delete") + ": " + p.name, "ok");
         await this.loadProxies();
       } catch (e) { this.toast(e.message, "error"); }
+    },
+
+    // ---------- sources (router pool) ----------
+    async loadSources() {
+      try {
+        const pid = this.poolId || "go";
+        this.sources = (await this.api("/pools/" + encodeURIComponent(pid) + "/sources")) || [];
+        this.sourcesError = "";
+      } catch (e) {
+        this.sourcesError = e.message;
+      }
+    },
+
+    async resetSource(s) {
+      try {
+        await this.api("/sources/" + s.id + "/reset", { method: "POST", body: {} });
+        this.toast(this.t("src_reset") + ": " + s.name, "ok");
+        await this.loadSources();
+      } catch (e) { this.toast(e.message, "error"); }
+    },
+
+    async toggleSource(s) {
+      try {
+        await this.api("/sources/" + s.id, { method: "PUT", body: { enabled: !s.enabled } });
+        await this.loadSources();
+      } catch (e) { this.toast(e.message, "error"); }
+    },
+
+    sourceModels(s) {
+      return Object.keys((s && s.model_map) || {});
     },
 
     // ---------- sing-box ----------

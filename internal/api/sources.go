@@ -52,21 +52,34 @@ func (s *Server) updateSource(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, err.Error())
 		return
 	}
+	s.notifySourceReset(id)
 	writeJSON(w, 200, src)
 }
 
 func (s *Server) deleteSource(w http.ResponseWriter, r *http.Request) {
-	if err := s.deps.Store.DeleteSource(r.Context(), pathID(r, "id")); err != nil {
+	id := pathID(r, "id")
+	if err := s.deps.Store.DeleteSource(r.Context(), id); err != nil {
 		writeError(w, 400, err.Error())
 		return
 	}
+	s.notifySourceReset(id)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func (s *Server) resetSource(w http.ResponseWriter, r *http.Request) {
-	if err := s.deps.Store.ResetSource(r.Context(), pathID(r, "id")); err != nil {
+	id := pathID(r, "id")
+	if err := s.deps.Store.ResetSource(r.Context(), id); err != nil {
 		writeError(w, 400, err.Error())
 		return
 	}
+	s.notifySourceReset(id)
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// notifySourceReset сообщает data plane, что in-memory состояние источника
+// (cooldown моделей, выученные лимиты) нужно сбросить после ручного действия.
+func (s *Server) notifySourceReset(id string) {
+	if s.deps.OnSourceReset != nil {
+		s.deps.OnSourceReset(id)
+	}
 }

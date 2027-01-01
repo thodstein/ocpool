@@ -244,6 +244,7 @@ func newApp(paths *config.Paths, log *slog.Logger, opts appOptions, lock *instan
 		Updater:           updaterAdapter{svc: a.updaterSvc},
 		Autostart:         autostartAdapter{},
 		OnSettingsChanged: a.applySettings,
+		OnSourceReset:     a.proxyH.ClearSourceCooldowns,
 	})
 	a.apiHandler = a.apiSrv.Handler()
 	a.webHandler = web.Handler()

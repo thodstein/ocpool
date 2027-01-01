@@ -91,10 +91,24 @@ OCPool — автономная локальная утилита для Windows
 - **Пул-маршрутизатор** (`pool_sources`, таблица создаётся миграцией): пул с ≥1 источником обслуживается
   `proxy/router.go` — `/models` = объединение `model_map` активных источников; `POST /chat/completions`,
   `/responses`, `/messages` маршрутизируются по модели (priority ASC), модель переписывается под источник,
-  при отказе (429/401/403/402/5xx/сеть/ошибка первого SSE-чанка) источник получает cooldown
-  (`DecideCooldown`) и запрос прозрачно уходит на следующий; `401` → `INVALID` до ручного reset.
-  Ключи источников шифруются, в API только маска. WebSocket `/responses` и `/responses/{id}` в router-режиме
-  не поддерживаются (501/404). API: `/api/v1/pools/{id}/sources`, `/api/v1/sources/{id}`, `…/reset`.
+  при отказе (429/401/403/402/5xx/сеть/ошибка первого SSE-чанка) запрос прозрачно уходит на следующий
+  источник. **Cooldown — по паре «источник + модель»** (`proxy/router_limit.go`, in-memory): отказ одной
+  модели не блокирует остальные модели источника, источник в БД остаётся `ACTIVE` с `last_error`
+  (модели-уровневый `DecideCooldown`); `401` → `INVALID` всего источника до ручного reset. Из 429-ответа
+  Google извлекаются `Please retry in Ns` (точный until вместо дефолтных 60 с) и RPM-лимит
+  (`metric: …_requests, limit: N … per minute`) — далее запросы к этой модели разводятся по скользящему
+  окну в минуту (`waitModelSlot`), чтобы не повторять 429. При всех моделях в cooldown — 503 `no_source`
+  с `Retry-After`. Ручной reset/update/delete источника (`api.Deps.OnSourceReset`) сбрасывает in-memory
+  cooldown его моделей. Ключи источников шифруются, в API только маска. WebSocket `/responses` и
+  `/responses/{id}` в router-режиме не поддерживаются (501/404). API: `/api/v1/pools/{id}/sources`,
+  `/api/v1/sources/{id}`, `…/reset`.
+- **Google AI Studio API** (free tier): источник `Google AI Studio API` — обычный OpenAI-совместимый
+  источник роутера с `base_url=https://generativelanguage.googleapis.com/v1beta/openai` и ключом из AI Studio
+  («Get API key»). Нативный tool-calling: Google требует возвращать `thought_signature` из
+  `tool_calls[].extra_content.google.thought_signature` в следующем запросе (иначе 400) — OpenCode 2.3+
+  его сохраняет; при потере допустим плейсхолдер `skip_thought_signature_validator`. `gemini-4-neon`,
+  `gemini-4-carbon`, `gemini-pro-latest` на free tier имеют `limit: 0` (429) — в источник не включаются.
+  Веб-мост `AI Studio` (без ключа) остаётся отдельным источником и для агентских задач не используется.
 - **Патчинг OpenCode**: `tidwall/sjson` по сырому JSONC (комментарии сохраняются), BOM снимается,
   бэкап `*.ocpool.bak.<YYYYMMDD-HHMMSS>` (≤5), атомарная запись tmp → Sync → Rename, затем
   обязательная проверка `verifyNonDestructive`.

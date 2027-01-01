@@ -65,6 +65,12 @@ type Handler struct {
 
 	modelsMu    sync.Mutex
 	modelsCache map[string]*modelsCacheEntry
+
+	// Модель-уровневые cooldown и выученные RPM-лимиты источников роутера
+	// (см. router_limit.go). Ключ — «sourceID\x00clientModel».
+	coolMu     sync.Mutex
+	modelCool  map[string]time.Time
+	modelRates map[string]*modelRate
 }
 
 type modelsCacheEntry struct {
@@ -97,6 +103,8 @@ func New(opts Options) *Handler {
 		hedgeEnabled: opts.HedgeEnabled,
 		hedgeDelay:   opts.HedgeDelay,
 		modelsCache:  make(map[string]*modelsCacheEntry),
+		modelCool:    make(map[string]time.Time),
+		modelRates:   make(map[string]*modelRate),
 	}
 	if h.hedgeDelay <= 0 {
 		h.hedgeDelay = 4 * time.Second

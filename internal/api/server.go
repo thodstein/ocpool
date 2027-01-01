@@ -64,6 +64,9 @@ type Deps struct {
 	OnOpenCodeSynced func()
 	// OnSettingsChanged вызывается после изменения настроек (переприменение к компонентам).
 	OnSettingsChanged func(ctx context.Context)
+	// OnSourceReset вызывается после ручного сброса, изменения или удаления
+	// источника пула-маршрутизатора — сбрасывает in-memory cooldown его моделей.
+	OnSourceReset func(id string)
 }
 
 // Server — HTTP-сервер Admin API.

@@ -22,7 +22,8 @@ import (
 //   - GET /models: объединение карт моделей источников;
 //   - POST /chat/completions, /responses, /messages: выбор источников по модели
 //     (priority ASC, затем created_at, id), автоматическое переключение на
-//     следующий источник при отказе/лимите/сети, cooldown источника.
+//     следующий источник при отказе/лимите/сети, cooldown пары
+//     «источник + модель» (см. router_limit.go) и RPM-пейсинг выученных лимитов.
 func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request, pool *storage.Pool, meta requestMeta, bodyBytes []byte, bodyKnown bool, sources []*storage.Source) {
 	ctx := r.Context()
 	started := time.Now()
@@ -95,6 +96,7 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request, pool *sto
 	}
 	var cands []candidate
 	var inCooldown int
+	var retryAt time.Time
 	for _, s := range sources {
 		if !s.Enabled || s.State == storage.StateInvalid || s.State == storage.StateDisabled {
 			continue
@@ -105,6 +107,16 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request, pool *sto
 		}
 		if s.CooldownUntil != nil && s.CooldownUntil.After(now) {
 			inCooldown++
+			if retryAt.IsZero() || s.CooldownUntil.Before(retryAt) {
+				retryAt = *s.CooldownUntil
+			}
+			continue
+		}
+		if until, cooling := h.cooldownModelUntil(s.ID, model, now); cooling {
+			inCooldown++
+			if retryAt.IsZero() || until.Before(retryAt) {
+				retryAt = until
+			}
 			continue
 		}
 		cands = append(cands, candidate{src: s, upstreamModel: um})
@@ -113,6 +125,13 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request, pool *sto
 		msg := "модель " + model + " недоступна: нет активных источников"
 		if inCooldown > 0 {
 			msg += " (источников в cooldown: " + itoa(inCooldown) + ")"
+			if d := time.Until(retryAt); d > 0 {
+				secs := int((d + time.Second - 1) / time.Second)
+				if secs < 1 {
+					secs = 1
+				}
+				w.Header().Set("Retry-After", itoa(secs))
+			}
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": map[string]any{"message": msg, "type": "no_source"},
@@ -126,6 +145,11 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request, pool *sto
 	lastStatus := 0
 	lastReason := ""
 	for _, c := range cands {
+		// RPM-пейсинг: если для пары «источник + модель» уже выучен лимит
+		// (из 429-ответа), ждём свободный слот вместо повторного 429.
+		if !h.waitModelSlot(ctx, c.src.ID, model) {
+			return
+		}
 		attempts++
 		attemptBody := bodyBytes
 		if c.upstreamModel != model {
@@ -138,6 +162,7 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request, pool *sto
 			bctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = h.store.RecordSourceSuccess(bctx, c.src.ID)
 			cancel()
+			h.clearModelCooldown(c.src.ID, model)
 			sel := &rotator.Selection{
 				Pool:        pool,
 				Account:     &storage.Account{ID: c.src.ID, Label: c.src.Name},
@@ -159,14 +184,35 @@ func (h *Handler) handleRouter(w http.ResponseWriter, r *http.Request, pool *sto
 		if status > 0 {
 			lastReason += " HTTP " + itoa(status)
 		}
-		dec := rotator.DecideCooldown(kind, 0, 0, res.fail.info.Headers, time.Now())
-		var until *time.Time
-		if !dec.Until.IsZero() {
-			u := dec.Until
-			until = &u
+		if kind == rotator.KindNone {
+			// Клиент отменил запрос — остальные источники не трогаем.
+			break
+		}
+		nowF := time.Now()
+		dec := rotator.DecideCooldown(kind, 0, 0, res.fail.info.Headers, nowF)
+		if kind == rotator.KindRateLimit {
+			// Google отдаёт точное время разблокировки в теле 429 («Please retry in 42.09s»).
+			if d, ok := parseRetryHint(res.fail.info.Body); ok {
+				dec.Until = nowF.Add(d)
+			}
+			// Учим RPM-лимит модели, чтобы дальше разводить запросы по окну.
+			if limit, ok := parseRPMLimit(res.fail.info.Body); ok {
+				h.setModelRPMLimit(c.src.ID, model, limit)
+			}
 		}
 		bctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = h.store.RecordSourceFailure(bctx, c.src.ID, dec.State, until, lastReason, status)
+		if kind == rotator.KindInvalidAuth {
+			// 401 — проблема ключа всего источника: INVALID до ручного reset.
+			_ = h.store.RecordSourceFailure(bctx, c.src.ID, dec.State, nil, lastReason, status)
+		} else {
+			// Остальные отказы — пауза только для пары «источник + модель»:
+			// другие модели источника (со своими лимитами) продолжают работать,
+			// поэтому источник в БД остаётся ACTIVE с last_error.
+			if !dec.Until.IsZero() {
+				h.setModelCooldown(c.src.ID, model, dec.Until)
+			}
+			_ = h.store.RecordSourceFailure(bctx, c.src.ID, storage.StateActive, nil, lastReason, status)
+		}
 		cancel()
 		h.publishSwitch(pool.ID, c.src.ID, kind)
 	}

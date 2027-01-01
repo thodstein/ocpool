@@ -156,12 +156,18 @@ func TestRouterAutoSwitchOnRateLimit(t *testing.T) {
 		t.Fatalf("B должен получить ключ источника, получено %q", callsB[0].Key)
 	}
 
+	// Отказ 429 — пауза только пары «A + deepseek-v4.1-flash»: сам источник
+	// остаётся ACTIVE с last_error (другие модели источника не должны страдать).
 	gotA := env.sourceByID(srcA.ID)
-	if gotA.State != storage.StateCooldownRate || gotA.CooldownUntil == nil || !gotA.CooldownUntil.After(time.Now()) {
-		t.Fatalf("источник A должен уйти в cooldown rate limit: %+v", gotA)
+	if gotA.State != storage.StateActive || gotA.LastError == nil || gotA.CooldownUntil != nil {
+		t.Fatalf("источник A должен остаться ACTIVE с last_error: %+v", gotA)
 	}
-	if d := time.Until(*gotA.CooldownUntil); d < 25*time.Second || d > 35*time.Second {
-		t.Fatalf("cooldown A по Retry-After 30с не учтён: %v", d)
+	until, cooling := env.handler.cooldownModelUntil(srcA.ID, "deepseek-v4.1-flash", time.Now())
+	if !cooling {
+		t.Fatalf("модель deepseek-v4.1-flash источника A должна получить cooldown")
+	}
+	if d := time.Until(until); d < 25*time.Second || d > 35*time.Second {
+		t.Fatalf("cooldown модели A по Retry-After 30с не учтён: %v", d)
 	}
 	gotB := env.sourceByID(srcB.ID)
 	if gotB.State != storage.StateActive || gotB.SuccessRequests != 1 || gotB.LastError != nil {
@@ -180,10 +186,11 @@ func TestRouterAutoSwitchOnRateLimit(t *testing.T) {
 		t.Fatalf("ожидалось 2 вызова B, было %d", len(mockB.getCalls()))
 	}
 
-	// Сброс cooldown A (как после истечения окна / ручного reset) → снова приоритет A.
+	// Сброс cooldown A (как ручной reset источника в API: БД + память data plane) → снова приоритет A.
 	if err := env.store.ResetSource(context.Background(), srcA.ID); err != nil {
 		t.Fatal(err)
 	}
+	env.handler.ClearSourceCooldowns(srcA.ID)
 	env.mock.setBehavior("sk-src-a", func(w http.ResponseWriter, r *http.Request, body []byte) {
 		respondOK(w, r, body)
 	})
@@ -253,9 +260,126 @@ func TestRouterAllSourcesFail(t *testing.T) {
 		t.Fatalf("ожидалось сообщение об исчерпании источников: %s", body)
 	}
 	for _, id := range []string{srcA.ID, srcB.ID} {
-		if got := env.sourceByID(id); got.State != storage.StateCooldownTransient || got.CooldownUntil == nil {
-			t.Fatalf("источник %s должен быть в cooldown: %+v", got.Name, got.State)
+		got := env.sourceByID(id)
+		if got.State != storage.StateActive || got.LastError == nil || got.CooldownUntil != nil {
+			t.Fatalf("источник %s должен остаться ACTIVE с last_error: %+v", got.Name, got)
 		}
+		if _, cooling := env.handler.cooldownModelUntil(id, "m", time.Now()); !cooling {
+			t.Fatalf("модель m источника %s должна быть в cooldown", got.Name)
+		}
+	}
+	// Пока модель в cooldown, повторный запрос отклоняется сразу (503 + Retry-After),
+	// без новых обращений к источникам.
+	callsA, callsB := len(env.mock.getCalls()), len(mockB.getCalls())
+	resp, body = env.post("/pool/router/v1/chat/completions", "", chatBody("m", false))
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, "cooldown") {
+		t.Fatalf("повтор в cooldown: status=%d body=%s", resp.StatusCode, body)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("ожидался заголовок Retry-After")
+	}
+	if len(env.mock.getCalls()) != callsA || len(mockB.getCalls()) != callsB {
+		t.Fatalf("в cooldown источники не должны вызываться")
+	}
+}
+
+// 429 Google с телом «Please retry in Ns» и строкой квоты «limit: N … per minute»:
+// cooldown ставится только на эту модель, другие модели источника работают,
+// а из тела выучиваются Retry-хинт и RPM-лимит.
+func TestRouterModelScopedCooldownAndGoogleHints(t *testing.T) {
+	env := newProxyEnv(t, envOpts{})
+	createRouterPool(t, env)
+	srcA := addSource(t, env, "A", env.mock.srv.URL+"/v1", "sk-a", map[string]string{
+		"gemini-x": "gemini-x",
+		"gemini-y": "gemini-y",
+	}, 10)
+	env.mock.setBehavior("sk-a", func(w http.ResponseWriter, r *http.Request, body []byte) {
+		if strings.Contains(string(body), `"gemini-x"`) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`[{"error":{"code":429,"message":"You exceeded your current quota.\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 15, model: gemini-x, description: Generate content requests per minute limit exceeded on Free Tier.\nPlease retry in 17.5s."}}]`))
+			return
+		}
+		respondOK(w, r, body)
+	})
+
+	// gemini-x → 429 от единственного источника; клиенту уходит 429.
+	resp, body := env.post("/pool/router/v1/chat/completions", "", chatBody("gemini-x", false))
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+	}
+	// Cooldown — по Retry-хинту из тела (17.5s), а не дефолтные 60с.
+	until, cooling := env.handler.cooldownModelUntil(srcA.ID, "gemini-x", time.Now())
+	if !cooling {
+		t.Fatal("gemini-x должен получить cooldown")
+	}
+	if d := time.Until(until); d < 15*time.Second || d > 20*time.Second {
+		t.Fatalf("ожидался cooldown ~17.5s из тела 429, получилось %v", d)
+	}
+	if rpm := env.handler.modelRPMLimit(srcA.ID, "gemini-x"); rpm != 15 {
+		t.Fatalf("ожидался выученный RPM 15, получилось %d", rpm)
+	}
+	// Источник в БД остаётся ACTIVE с last_error (cooldown — только у модели).
+	got := env.sourceByID(srcA.ID)
+	if got.State != storage.StateActive || got.LastError == nil || got.CooldownUntil != nil {
+		t.Fatalf("источник должен остаться ACTIVE с last_error: %+v", got)
+	}
+	// Другая модель того же источника работает: cooldown не на весь источник.
+	resp, body = env.post("/pool/router/v1/chat/completions", "", chatBody("gemini-y", false))
+	if resp.StatusCode != 200 || !strings.Contains(body, `"ok"`) {
+		t.Fatalf("gemini-y должен работать: status=%d body=%s", resp.StatusCode, body)
+	}
+	// Повтор gemini-x, пока он в cooldown → 503 с Retry-After, без вызова upstream.
+	calls := len(env.mock.getCalls())
+	resp, body = env.post("/pool/router/v1/chat/completions", "", chatBody("gemini-x", false))
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body, "cooldown") {
+		t.Fatalf("ожидался 503 в cooldown: status=%d body=%s", resp.StatusCode, body)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("ожидался заголовок Retry-After")
+	}
+	if len(env.mock.getCalls()) != calls {
+		t.Fatalf("upstream не должен вызываться, пока модель в cooldown")
+	}
+	// Ручной сброс источника снимает cooldown его моделей → запрос снова доходит до upstream.
+	env.handler.ClearSourceCooldowns(srcA.ID)
+	resp, _ = env.post("/pool/router/v1/chat/completions", "", chatBody("gemini-x", false))
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("после сброса запрос должен снова дойти до upstream (429), status=%d", resp.StatusCode)
+	}
+	if len(env.mock.getCalls()) != calls+1 {
+		t.Fatalf("после сброса ожидался новый вызов upstream: %d vs %d", len(env.mock.getCalls()), calls+1)
+	}
+}
+
+// RPM-пейсинг: после выученного лимита (1 запрос в окно) второй запрос ждёт
+// освобождения слота и не приводит к 429.
+func TestRouterModelRPMPacing(t *testing.T) {
+	old := modelRateWindow
+	modelRateWindow = 200 * time.Millisecond
+	t.Cleanup(func() { modelRateWindow = old })
+
+	env := newProxyEnv(t, envOpts{})
+	createRouterPool(t, env)
+	srcA := addSource(t, env, "A", env.mock.srv.URL+"/v1", "sk-a", map[string]string{"m": "m"}, 10)
+
+	// Учим лимит: 1 запрос на окно (например, из 429-ответа Google).
+	env.handler.setModelRPMLimit(srcA.ID, "m", 1)
+	resp, body := env.post("/pool/router/v1/chat/completions", "", chatBody("m", false))
+	if resp.StatusCode != 200 {
+		t.Fatalf("первый запрос: status=%d body=%s", resp.StatusCode, body)
+	}
+	start := time.Now()
+	resp, body = env.post("/pool/router/v1/chat/completions", "", chatBody("m", false))
+	elapsed := time.Since(start)
+	if resp.StatusCode != 200 {
+		t.Fatalf("второй запрос: status=%d body=%s", resp.StatusCode, body)
+	}
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("второй запрос должен ждать окно RPM (~200мс), прошло %v", elapsed)
+	}
+	if len(env.mock.getCalls()) != 2 {
+		t.Fatalf("ожидалось 2 вызова upstream, было %d", len(env.mock.getCalls()))
 	}
 }
 

@@ -34,8 +34,11 @@ var (
 
 const (
 	aiStudioChatURL = "https://aistudio.google.com/prompts/new_chat"
-	chatTimeout     = 150 * time.Second
+	chatTimeout     = 240 * time.Second
 	pageReadyWait   = 35 * time.Second
+	// maxWorkers — сколько вкладок Chrome обслуживают запросы параллельно
+	// (лид-сессия + субагенты + служебные вызовы OpenCode не ждут друг друга).
+	maxWorkers = 4
 )
 
 // UpstreamStatusError — ошибка генерации на стороне AI Studio (403/429/5xx).
@@ -63,31 +66,28 @@ type BridgeConfig struct {
 }
 
 // Bridge управляет отдельным окном Chrome и через CDP (WebSocket) отправляет
-// промпты в Playground AI Studio, перехватывая ответ GenerateContent.
+// промпты в Playground AI Studio. Запросы обслуживает пул вкладок (воркеров):
+// несколько одновременных запросов (сессия + субагенты) не ждут друг друга.
 type Bridge struct {
 	cfg BridgeConfig
 	log *slog.Logger
 
-	// mu сериализует Chat и жизненный цикл соединения.
-	mu sync.Mutex
+	mu   sync.Mutex // жизненный цикл Chrome и пула воркеров
+	cond *sync.Cond // ожидание свободного воркера
 
 	chromePath string
 	userDir    string
 	cmd        *exec.Cmd
 	port       int
-	conn       *websocket.Conn
+	workers    []*cdpWorker
+	workerSeq  int
 
-	writeMu sync.Mutex
-	rpcMu   sync.Mutex
-	rpcSeq  int64
-	pending map[int64]chan rpcReply
-
-	evMu   sync.Mutex
-	gen    map[string]int
-	waiter *genWaiter
-
+	// appliedCookie — cookies, последними инжектированными в контекст браузера
+	// (пусто — используется сессия из профиля моста).
 	appliedCookie string
-	appliedModel  string
+
+	// modelMu сериализует смену модели (localStorage общий для всех вкладок).
+	modelMu sync.Mutex
 
 	running  atomic.Bool
 	loggedIn atomic.Bool
@@ -123,7 +123,39 @@ type genEvent struct {
 	err     error
 }
 
-// NewBridge создаёт мост (браузер запускается лениво при первом Chat).
+// cdpWorker — одна вкладка Chrome со своим CDP-соединением и своим Playground.
+type cdpWorker struct {
+	id   int
+	conn *websocket.Conn
+	busy bool // под Bridge.mu
+	dead atomic.Bool
+
+	writeMu sync.Mutex
+	rpcMu   sync.Mutex
+	rpcSeq  int64
+	pending map[int64]chan rpcReply
+
+	evMu   sync.Mutex
+	gen    map[string]int
+	waiter *genWaiter
+
+	loadedMu    sync.Mutex
+	loadedModel string // модель, реально загруженная на странице вкладки
+}
+
+func (w *cdpWorker) getLoadedModel() string {
+	w.loadedMu.Lock()
+	defer w.loadedMu.Unlock()
+	return w.loadedModel
+}
+
+func (w *cdpWorker) setLoadedModel(m string) {
+	w.loadedMu.Lock()
+	w.loadedModel = m
+	w.loadedMu.Unlock()
+}
+
+// NewBridge создаёт мост (браузер запускается лениво при первом запросе).
 func NewBridge(cfg BridgeConfig) *Bridge {
 	log := cfg.Log
 	if log == nil {
@@ -134,14 +166,13 @@ func NewBridge(cfg BridgeConfig) *Bridge {
 		log:        log,
 		chromePath: cfg.ChromePath,
 		userDir:    cfg.UserDataDir,
-		pending:    make(map[int64]chan rpcReply),
-		gen:        make(map[string]int),
 	}
+	b.cond = sync.NewCond(&b.mu)
 	b.lastErr.Store("")
 	return b
 }
 
-// Running сообщает, запущен ли браузер и живо ли CDP-соединение.
+// Running сообщает, запущен ли браузер моста.
 func (b *Bridge) Running() bool { return b.running.Load() }
 
 // LoggedIn сообщает, подтверждён ли вход в AI Studio в последней сессии.
@@ -163,7 +194,7 @@ func (b *Bridge) setErr(err error) {
 	b.lastErr.Store(err.Error())
 }
 
-// Stop закрывает соединение и завершает процесс Chrome (идемпотентно).
+// Stop закрывает соединения и завершает процесс Chrome (идемпотентно).
 func (b *Bridge) Stop() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -171,10 +202,13 @@ func (b *Bridge) Stop() {
 }
 
 func (b *Bridge) stopLocked() {
-	if b.conn != nil {
-		_ = b.conn.Close(websocket.StatusNormalClosure, "bye")
-		b.conn = nil
+	for _, w := range b.workers {
+		w.dead.Store(true)
+		if w.conn != nil {
+			_ = w.conn.Close(websocket.StatusNormalClosure, "bye")
+		}
 	}
+	b.workers = nil
 	if b.cmd != nil && b.cmd.Process != nil {
 		killProcessTree(b.cmd.Process.Pid)
 		b.cmd = nil
@@ -183,7 +217,7 @@ func (b *Bridge) stopLocked() {
 	b.running.Store(false)
 	b.loggedIn.Store(false)
 	b.appliedCookie = ""
-	b.appliedModel = ""
+	b.cond.Broadcast()
 }
 
 // pidFile — файл с PID браузера моста (для очистки осиротевшего Chrome).
@@ -194,9 +228,13 @@ func (b *Bridge) pidFile() string {
 // EnsureRunning поднимает браузер (если нужно), открывает Playground AI Studio
 // с сессией из профиля моста или с переданными cookies и проверяет вход.
 func (b *Bridge) EnsureRunning(ctx context.Context, cookie string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if err := b.ensureReadyLocked(ctx, cookie); err != nil {
+	w, err := b.acquireWorker(ctx)
+	if err != nil {
+		b.setErr(err)
+		return err
+	}
+	defer b.releaseWorker(w)
+	if err := b.ensureReady(ctx, w, cookie); err != nil {
 		b.setErr(err)
 		return err
 	}
@@ -204,49 +242,232 @@ func (b *Bridge) EnsureRunning(ctx context.Context, cookie string) error {
 	return nil
 }
 
-// ensureReadyLocked гарантирует живой CDP и загруженный Playground AI Studio
-// с активной веб-сессией. Сначала пробует cookies, уже сохранённые в профиле
-// моста (Google сам их ротирует), и только при неудаче инжектит переданную
-// строку cookie. После успеха экспортирует свежие cookies наружу.
-func (b *Bridge) ensureReadyLocked(ctx context.Context, cookie string) error {
-	if err := b.ensureConnLocked(ctx); err != nil {
+// acquireWorker выдаёт свободный воркер (создаёт вкладку, пока пул не полон).
+// Если все заняты — ждёт освобождения до отмены ctx.
+func (b *Bridge) acquireWorker(ctx context.Context) (*cdpWorker, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for {
+		if err := b.ensureChromeLocked(ctx); err != nil {
+			return nil, err
+		}
+		live := 0
+		var free *cdpWorker
+		for _, w := range b.workers {
+			if w.dead.Load() {
+				continue
+			}
+			live++
+			if !w.busy {
+				free = w
+			}
+		}
+		if free != nil {
+			free.busy = true
+			return free, nil
+		}
+		if live < maxWorkers {
+			w, err := b.spawnWorkerLocked(ctx)
+			if err != nil {
+				// Возможно, Chrome умер — перезапускаем его один раз.
+				b.stopLocked()
+				if e2 := b.ensureChromeLocked(ctx); e2 == nil {
+					if w2, e3 := b.spawnWorkerLocked(ctx); e3 == nil {
+						w2.busy = true
+						return w2, nil
+					}
+				}
+				return nil, err
+			}
+			w.busy = true
+			return w, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// Все воркеры заняты: ждём освобождения или отмены контекста.
+		waitCh := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				b.mu.Lock()
+				b.cond.Broadcast()
+				b.mu.Unlock()
+			case <-waitCh:
+			}
+		}()
+		b.cond.Wait()
+		close(waitCh)
+	}
+}
+
+func (b *Bridge) releaseWorker(w *cdpWorker) {
+	b.mu.Lock()
+	if w != nil {
+		if w.dead.Load() {
+			b.dropWorkerLocked(w)
+		} else {
+			w.busy = false
+		}
+	}
+	b.cond.Broadcast()
+	b.mu.Unlock()
+}
+
+func (b *Bridge) dropWorkerLocked(w *cdpWorker) {
+	out := b.workers[:0]
+	for _, x := range b.workers {
+		if x != w {
+			out = append(out, x)
+		}
+	}
+	b.workers = out
+}
+
+// ensureChromeLocked поднимает Chrome (без вкладок), если он ещё не запущен.
+func (b *Bridge) ensureChromeLocked(ctx context.Context) error {
+	if b.cmd != nil && b.cmd.Process != nil && b.running.Load() {
+		return nil
+	}
+	if b.chromePath == "" {
+		b.chromePath = FindChrome()
+	}
+	if b.chromePath == "" {
+		return ErrNoChrome
+	}
+	if b.cmd != nil || len(b.workers) > 0 {
+		b.stopLocked()
+	}
+	if err := os.MkdirAll(b.userDir, 0o700); err != nil {
+		return fmt.Errorf("каталог профиля Chrome: %w", err)
+	}
+	port, err := freePort()
+	if err != nil {
 		return err
 	}
-	if b.appliedCookie != "" && b.appliedCookie != cookie {
-		// Пользователь прислал новые cookies — переинжектим.
-		if err := b.setCookiesLocked(ctx, cookie); err != nil {
+	// Подчистим Chrome моста, оставшийся от прошлого запуска OCPool (жёсткое завершение).
+	killStaleBridge(b.pidFile())
+	args := []string{
+		"--remote-debugging-port=" + strconv.Itoa(port),
+		"--user-data-dir=" + b.userDir,
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-sync",
+		"--lang=en-US",
+		"--window-size=560,420",
+		"--window-position=60,60",
+		"about:blank",
+	}
+	cmd := exec.Command(b.chromePath, args...)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("запуск Chrome: %w", err)
+	}
+	b.cmd = cmd
+	b.port = port
+	_ = os.WriteFile(b.pidFile(), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+
+	base := "http://127.0.0.1:" + strconv.Itoa(port)
+	if err := waitHTTP(ctx, base+"/json/version", 25*time.Second); err != nil {
+		b.stopLocked()
+		return fmt.Errorf("Chrome DevTools не поднялся: %w", err)
+	}
+	b.running.Store(true)
+	minimizeProcessWindows(cmd.Process.Pid)
+	return nil
+}
+
+// spawnWorkerLocked создаёт новую вкладку Chrome и CDP-соединение к ней.
+func (b *Bridge) spawnWorkerLocked(ctx context.Context) (*cdpWorker, error) {
+	base := "http://127.0.0.1:" + strconv.Itoa(b.port)
+	wsURL, err := newPageTarget(ctx, base)
+	if err != nil {
+		return nil, err
+	}
+	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	conn, _, derr := websocket.Dial(dctx, wsURL, nil)
+	cancel()
+	if derr != nil {
+		return nil, fmt.Errorf("CDP websocket: %w", derr)
+	}
+	conn.SetReadLimit(32 << 20)
+	b.workerSeq++
+	w := &cdpWorker{
+		id:      b.workerSeq,
+		conn:    conn,
+		pending: make(map[int64]chan rpcReply),
+		gen:     make(map[string]int),
+	}
+	// Чтение CDP-соединения запускаем до первых RPC-вызовов.
+	go b.readLoop(w)
+	for _, m := range []string{"Network.enable", "Page.enable"} {
+		if _, err := w.call(ctx, m, map[string]any{}); err != nil {
+			_ = conn.Close(websocket.StatusNormalClosure, "init failed")
+			return nil, err
+		}
+	}
+	b.workers = append(b.workers, w)
+	return w, nil
+}
+
+// ensureReady открывает свежий Playground и проверяет вход; при необходимости
+// инжектит cookies и повторяет. После успеха экспортирует свежие cookies.
+func (b *Bridge) ensureReady(ctx context.Context, w *cdpWorker, cookie string) error {
+	// Пользователь прислал новые cookies — переинжектим в контекст браузера.
+	b.mu.Lock()
+	needReinject := cookie != "" && b.appliedCookie != "" && b.appliedCookie != cookie
+	if needReinject {
+		b.appliedCookie = cookie
+		for _, x := range b.workers {
+			x.setLoadedModel("")
+		}
+	}
+	b.mu.Unlock()
+	if needReinject {
+		if err := w.setCookies(ctx, cookie); err != nil {
 			return err
 		}
-		b.appliedCookie = cookie
-		b.appliedModel = ""
 	}
-	err := b.openNewChatLocked(ctx)
+	err := w.openNewChat(ctx)
 	if err == nil {
-		b.exportFreshCookies(ctx)
+		b.loggedIn.Store(true)
+		b.exportFreshCookies(ctx, w)
 		return nil
 	}
-	if errors.Is(err, ErrNotLoggedIn) && cookie != "" && b.appliedCookie != cookie {
-		if serr := b.setCookiesLocked(ctx, cookie); serr != nil {
-			return serr
+	if errors.Is(err, ErrNotLoggedIn) && cookie != "" {
+		b.mu.Lock()
+		need := b.appliedCookie != cookie
+		b.mu.Unlock()
+		if need {
+			if serr := w.setCookies(ctx, cookie); serr != nil {
+				return serr
+			}
+			b.mu.Lock()
+			b.appliedCookie = cookie
+			for _, x := range b.workers {
+				x.setLoadedModel("")
+			}
+			b.mu.Unlock()
+			if err2 := w.openNewChat(ctx); err2 != nil {
+				return err2
+			}
+			b.loggedIn.Store(true)
+			b.exportFreshCookies(ctx, w)
+			return nil
 		}
-		b.appliedCookie = cookie
-		b.appliedModel = ""
-		if err2 := b.openNewChatLocked(ctx); err2 != nil {
-			return err2
-		}
-		b.exportFreshCookies(ctx)
-		return nil
+	}
+	if errors.Is(err, ErrNotLoggedIn) {
+		b.loggedIn.Store(false)
 	}
 	return err
 }
 
 // exportFreshCookies забирает актуальные cookies веб-сессии из браузера моста
 // и отдаёт их в OnFreshCookies (сохранение в хранилище OCPool).
-func (b *Bridge) exportFreshCookies(ctx context.Context) {
+func (b *Bridge) exportFreshCookies(ctx context.Context, w *cdpWorker) {
 	if b.cfg.OnFreshCookies == nil {
 		return
 	}
-	raw, err := b.call(ctx, "Network.getAllCookies", map[string]any{})
+	raw, err := w.call(ctx, "Network.getAllCookies", map[string]any{})
 	if err != nil {
 		return
 	}
@@ -284,86 +505,111 @@ func (b *Bridge) exportFreshCookies(ctx context.Context) {
 	b.cfg.OnFreshCookies(strings.Join(pairs, "; "))
 }
 
-// ensureConnLocked поднимает Chrome и CDP-соединение, если их ещё нет.
-func (b *Bridge) ensureConnLocked(ctx context.Context) error {
-	if b.conn != nil && b.cmd != nil && b.cmd.Process != nil && b.running.Load() {
+// Chat отправляет prompt в Playground AI Studio под моделью model и
+// возвращает текст ответа. Запрос обслуживается на свободном воркере.
+func (b *Bridge) Chat(ctx context.Context, cookie, model, prompt string) (string, error) {
+	w, err := b.acquireWorker(ctx)
+	if err != nil {
+		b.setErr(err)
+		return "", err
+	}
+	defer b.releaseWorker(w)
+
+	if err := b.ensureReady(ctx, w, cookie); err != nil {
+		b.setErr(err)
+		return "", err
+	}
+	if err := b.ensureModel(ctx, w, model); err != nil {
+		b.setErr(err)
+		return "", err
+	}
+	w.resetGen()
+
+	waiter := &genWaiter{ch: make(chan genEvent, 8)}
+	w.setWaiter(waiter)
+	defer w.setWaiter(nil)
+
+	if err := w.sendPrompt(ctx, prompt); err != nil {
+		b.setErr(err)
+		return "", err
+	}
+
+	timer := time.NewTimer(chatTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-timer.C:
+			b.setErr(ErrChatTimeout)
+			return "", ErrChatTimeout
+		case ev := <-waiter.ch:
+			if ev.err != nil {
+				b.setErr(ev.err)
+				return "", ev.err
+			}
+			if ev.status == http.StatusOK {
+				if ev.text != "" {
+					b.setErr(nil)
+					b.exportFreshCookies(ctx, w)
+					return ev.text, nil
+				}
+				continue // пустой/нечитаемый чанк — ждём следующий
+			}
+			if ev.status != 0 {
+				se := &UpstreamStatusError{Status: ev.status, Message: ev.message}
+				b.setErr(se)
+				return "", se
+			}
+		}
+	}
+}
+
+// ensureModel выставляет модель Playground через localStorage
+// (aiStudioUserPreference.promptModel) и перезагружает вкладку при смене.
+func (b *Bridge) ensureModel(ctx context.Context, w *cdpWorker, model string) error {
+	want := "models/" + strings.TrimPrefix(model, "models/")
+	if w.getLoadedModel() == want {
 		return nil
 	}
-	if b.conn != nil || b.cmd != nil {
-		// Соединение/процесс умерли — перезапускаем чисто.
-		b.stopLocked()
-	}
-	if b.chromePath == "" {
-		b.chromePath = FindChrome()
-	}
-	if b.chromePath == "" {
-		return ErrNoChrome
-	}
-	if err := os.MkdirAll(b.userDir, 0o700); err != nil {
-		return fmt.Errorf("каталог профиля Chrome: %w", err)
-	}
-	port, err := freePort()
+	// Сериализуем смену модели: localStorage общий для всех вкладок профиля.
+	b.modelMu.Lock()
+	defer b.modelMu.Unlock()
+	js := fmt.Sprintf(`(() => {
+		const KEY = 'aiStudioUserPreference';
+		let p = {};
+		try { p = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) { p = {}; }
+		if (p.promptModel === %q) return 'same';
+		p.promptModel = %q;
+		localStorage.setItem(KEY, JSON.stringify(p));
+		return 'changed';
+	})()`, want, want)
+	res, err := w.eval(ctx, js)
 	if err != nil {
 		return err
 	}
-	// Подчистим Chrome моста, оставшийся от прошлого запуска OCPool (жёсткое завершение).
-	killStaleBridge(b.pidFile())
-	args := []string{
-		"--remote-debugging-port=" + strconv.Itoa(port),
-		"--user-data-dir=" + b.userDir,
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-sync",
-		"--lang=en-US",
-		"--window-size=560,420",
-		"--window-position=60,60",
-		"about:blank",
-	}
-	cmd := exec.Command(b.chromePath, args...)
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("запуск Chrome: %w", err)
-	}
-	b.cmd = cmd
-	b.port = port
-	_ = os.WriteFile(b.pidFile(), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
-
-	base := "http://127.0.0.1:" + strconv.Itoa(port)
-	if err := waitHTTP(ctx, base+"/json/version", 25*time.Second); err != nil {
-		b.stopLocked()
-		return fmt.Errorf("Chrome DevTools не поднялся: %w", err)
-	}
-	wsURL, err := newPageTarget(ctx, base)
-	if err != nil {
-		b.stopLocked()
-		return err
-	}
-	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	conn, _, derr := websocket.Dial(dctx, wsURL, nil)
-	cancel()
-	if derr != nil {
-		b.stopLocked()
-		return fmt.Errorf("CDP websocket: %w", derr)
-	}
-	b.conn = conn
-	conn.SetReadLimit(32 << 20)
-	b.rpcMu.Lock()
-	b.pending = make(map[int64]chan rpcReply)
-	b.rpcMu.Unlock()
-	go b.readLoop(conn)
-	b.running.Store(true)
-	minimizeProcessWindows(cmd.Process.Pid)
-
-	for _, m := range []string{"Network.enable", "Page.enable"} {
-		if _, err := b.call(ctx, m, map[string]any{}); err != nil {
-			b.stopLocked()
+	// Что реально загружено на вкладке — видно по карточке модели в Run settings.
+	card, _ := w.eval(ctx, `(() => { const el = document.querySelector('.model-selector-card'); return el ? el.innerText : ''; })()`)
+	cardModel := strings.TrimPrefix(want, "models/")
+	if res == "changed" || !strings.Contains(card, cardModel) {
+		if err := w.openNewChat(ctx); err != nil {
 			return err
 		}
 	}
+	w.setLoadedModel(want)
 	return nil
 }
 
-// setCookiesLocked инжектит cookies веб-сессии в отдельный профиль Chrome.
-func (b *Bridge) setCookiesLocked(ctx context.Context, cookie string) error {
+// ---------- воркер ----------
+
+type pageState struct {
+	Textarea bool   `json:"ta"`
+	Account  bool   `json:"acc"`
+	URL      string `json:"url"`
+}
+
+// setCookies инжектит cookies веб-сессии в контекст браузера.
+func (w *cdpWorker) setCookies(ctx context.Context, cookie string) error {
 	cookies := make([]map[string]any, 0, 24)
 	exp := time.Now().Add(14 * 24 * time.Hour).Unix()
 	for _, p := range strings.Split(cookie, ";") {
@@ -390,89 +636,46 @@ func (b *Bridge) setCookiesLocked(ctx context.Context, cookie string) error {
 	if len(cookies) == 0 {
 		return errors.New("нет cookies для установки")
 	}
-	_, err := b.call(ctx, "Network.setCookies", map[string]any{"cookies": cookies})
+	_, err := w.call(ctx, "Network.setCookies", map[string]any{"cookies": cookies})
 	return err
 }
 
-// Chat отправляет prompt в Playground AI Studio под моделью model и
-// возвращает текст ответа.
-func (b *Bridge) Chat(ctx context.Context, cookie, model, prompt string) (string, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if err := b.ensureReadyLocked(ctx, cookie); err != nil {
-		b.setErr(err)
-		return "", err
-	}
-	if err := b.ensureModelLocked(ctx, model); err != nil {
-		b.setErr(err)
-		return "", err
-	}
-	b.resetGen()
-
-	w := &genWaiter{ch: make(chan genEvent, 8)}
-	b.setWaiter(w)
-	defer b.setWaiter(nil)
-
-	if err := b.sendPromptLocked(ctx, prompt); err != nil {
-		b.setErr(err)
-		return "", err
-	}
-
-	timer := time.NewTimer(chatTimeout)
-	defer timer.Stop()
-	for {
+// openNewChat открывает чистый чат Playground и ждёт готовности. При сбое
+// загрузки (страница ошибки /520 или таймаут) делает одну повторную попытку.
+func (w *cdpWorker) openNewChat(ctx context.Context) error {
+	w.setLoadedModel("")
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := w.call(ctx, "Page.navigate", map[string]any{"url": aiStudioChatURL}); err != nil {
+			return err
+		}
+		err := w.waitPageReady(ctx)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if errors.Is(err, ErrNotLoggedIn) || ctx.Err() != nil {
+			return err
+		}
+		// Страница ошибки AI Studio или таймаут — повторяем навигацию.
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-timer.C:
-			err := ErrChatTimeout
-			b.setErr(err)
-			return "", err
-		case ev := <-w.ch:
-			if ev.err != nil {
-				b.setErr(ev.err)
-				return "", ev.err
-			}
-			if ev.status == http.StatusOK {
-				if ev.text != "" {
-					b.setErr(nil)
-					return ev.text, nil
-				}
-				continue // пустой/нечитаемый чанк — ждём следующий
-			}
-			if ev.status != 0 {
-				se := &UpstreamStatusError{Status: ev.status, Message: ev.message}
-				b.setErr(se)
-				return "", se
-			}
+			return ctx.Err()
+		case <-time.After(1200 * time.Millisecond):
 		}
 	}
+	return lastErr
 }
 
-// openNewChatLocked открывает чистый чат Playground и ждёт готовности.
-func (b *Bridge) openNewChatLocked(ctx context.Context) error {
-	if _, err := b.call(ctx, "Page.navigate", map[string]any{"url": aiStudioChatURL}); err != nil {
-		return err
-	}
-	return b.waitPageReadyLocked(ctx)
-}
-
-type pageState struct {
-	Textarea bool   `json:"ta"`
-	Account  bool   `json:"acc"`
-	URL      string `json:"url"`
-}
-
-// waitPageReadyLocked ждёт появления поля ввода и проверяет вход в аккаунт.
-func (b *Bridge) waitPageReadyLocked(ctx context.Context) error {
+// waitPageReady ждёт появления поля ввода и проверяет вход в аккаунт.
+func (w *cdpWorker) waitPageReady(ctx context.Context) error {
 	deadline := time.Now().Add(pageReadyWait)
 	var last pageState
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		raw, err := b.eval(ctx, `(() => {
+		raw, err := w.eval(ctx, `(() => {
 			const ta = document.querySelector('textarea');
 			const acc = document.querySelector('button.account-switcher-button');
 			return JSON.stringify({ ta: !!ta, acc: !!acc, url: location.href });
@@ -481,11 +684,13 @@ func (b *Bridge) waitPageReadyLocked(ctx context.Context) error {
 			_ = json.Unmarshal([]byte(raw), &last)
 			if strings.Contains(last.URL, "accounts.google.com") {
 				// Google увёл на страницу входа — сессия недействительна.
-				b.loggedIn.Store(false)
 				return ErrNotLoggedIn
 			}
+			if strings.Contains(last.URL, "/520") {
+				// Страница ошибки AI Studio — повторяем навигацию.
+				return errors.New("AI Studio вернул страницу ошибки 520")
+			}
 			if last.Textarea && last.Account {
-				b.loggedIn.Store(true)
 				// Дадим Angular завершить первичную инициализацию.
 				time.Sleep(600 * time.Millisecond)
 				return nil
@@ -493,10 +698,8 @@ func (b *Bridge) waitPageReadyLocked(ctx context.Context) error {
 		}
 		if time.Now().After(deadline) {
 			if last.Textarea && !last.Account {
-				b.loggedIn.Store(false)
 				return ErrNotLoggedIn
 			}
-			b.loggedIn.Store(false)
 			return errors.New("AI Studio: страница Playground не загрузилась вовремя")
 		}
 		select {
@@ -507,40 +710,8 @@ func (b *Bridge) waitPageReadyLocked(ctx context.Context) error {
 	}
 }
 
-// ensureModelLocked выставляет модель Playground через localStorage
-// (aiStudioUserPreference.promptModel) и перезагружает страницу при смене.
-func (b *Bridge) ensureModelLocked(ctx context.Context, model string) error {
-	want := "models/" + strings.TrimPrefix(model, "models/")
-	if b.appliedModel == want {
-		return nil
-	}
-	js := fmt.Sprintf(`(() => {
-		const KEY = 'aiStudioUserPreference';
-		let p = {};
-		try { p = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) { p = {}; }
-		if (p.promptModel === %q) return 'same';
-		p.promptModel = %q;
-		localStorage.setItem(KEY, JSON.stringify(p));
-		return 'changed';
-	})()`, want, want)
-	res, err := b.eval(ctx, js)
-	if err != nil {
-		return err
-	}
-	if res == "changed" {
-		if _, err := b.call(ctx, "Page.navigate", map[string]any{"url": aiStudioChatURL}); err != nil {
-			return err
-		}
-		if err := b.waitPageReadyLocked(ctx); err != nil {
-			return err
-		}
-	}
-	b.appliedModel = want
-	return nil
-}
-
-// sendPromptLocked вводит текст в поле Playground и нажимает Run.
-func (b *Bridge) sendPromptLocked(ctx context.Context, prompt string) error {
+// sendPrompt вводит текст в поле Playground и нажимает Run.
+func (w *cdpWorker) sendPrompt(ctx context.Context, prompt string) error {
 	lit, _ := json.Marshal(prompt)
 	js := fmt.Sprintf(`(() => {
 		const ta = document.querySelector('textarea');
@@ -551,7 +722,7 @@ func (b *Bridge) sendPromptLocked(ctx context.Context, prompt string) error {
 		ta.dispatchEvent(new Event('input', { bubbles: true }));
 		return 'ok';
 	})()`, string(lit))
-	res, err := b.eval(ctx, js)
+	res, err := w.eval(ctx, js)
 	if err != nil {
 		return err
 	}
@@ -561,7 +732,7 @@ func (b *Bridge) sendPromptLocked(ctx context.Context, prompt string) error {
 	// Кнопка Run появляется после ввода текста.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		okRaw, e := b.eval(ctx, `!!document.querySelector('.ctrl-enter-submits')`)
+		okRaw, e := w.eval(ctx, `!!document.querySelector('.ctrl-enter-submits')`)
 		if e == nil && okRaw == "true" {
 			break
 		}
@@ -570,7 +741,7 @@ func (b *Bridge) sendPromptLocked(ctx context.Context, prompt string) error {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	clickRes, err := b.eval(ctx, `(() => { const b = document.querySelector('.ctrl-enter-submits'); if (!b) return 'no-btn'; b.click(); return 'ok'; })()`)
+	clickRes, err := w.eval(ctx, `(() => { const b = document.querySelector('.ctrl-enter-submits'); if (!b) return 'no-btn'; b.click(); return 'ok'; })()`)
 	if err != nil {
 		return err
 	}
@@ -578,27 +749,24 @@ func (b *Bridge) sendPromptLocked(ctx context.Context, prompt string) error {
 		return nil
 	}
 	// Фолбэк: Ctrl+Enter через реальный ввод CDP.
-	if _, err := b.call(ctx, "Input.dispatchKeyEvent", map[string]any{
+	if _, err := w.call(ctx, "Input.dispatchKeyEvent", map[string]any{
 		"type": "rawKeyDown", "modifiers": 2, "key": "Enter", "code": "Enter",
 		"windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
 	}); err != nil {
 		return err
 	}
-	_, err = b.call(ctx, "Input.dispatchKeyEvent", map[string]any{
+	_, err = w.call(ctx, "Input.dispatchKeyEvent", map[string]any{
 		"type": "keyUp", "modifiers": 2, "key": "Enter", "code": "Enter",
 		"windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
 	})
-	if err != nil {
-		return err
-	}
-	return nil
+	return err
 }
 
-// ---------- CDP RPC ----------
+// ---------- CDP RPC (воркер) ----------
 
-// eval выполняет JS на странице и возвращает сериализованный результат.
-func (b *Bridge) eval(ctx context.Context, expr string) (string, error) {
-	raw, err := b.call(ctx, "Runtime.evaluate", map[string]any{
+// eval выполняет JS на странице вкладки и возвращает значение.
+func (w *cdpWorker) eval(ctx context.Context, expr string) (string, error) {
+	raw, err := w.call(ctx, "Runtime.evaluate", map[string]any{
 		"expression":    expr,
 		"returnByValue": true,
 		"awaitPromise":  true,
@@ -625,7 +793,6 @@ func (b *Bridge) eval(ctx context.Context, expr string) (string, error) {
 	if v == "" || v == "null" {
 		return "", nil
 	}
-	// Строковые результаты приходят в кавычках JSON.
 	var s string
 	if json.Unmarshal(res.Result.Value, &s) == nil {
 		return s, nil
@@ -633,38 +800,37 @@ func (b *Bridge) eval(ctx context.Context, expr string) (string, error) {
 	return v, nil
 }
 
-// call отправляет CDP-команду и ждёт ответа.
-func (b *Bridge) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	conn := b.conn
-	if conn == nil {
+// call отправляет CDP-команду вкладке и ждёт ответа.
+func (w *cdpWorker) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if w.conn == nil {
 		return nil, ErrBridgeDown
 	}
-	id := atomic.AddInt64(&b.rpcSeq, 1)
+	id := atomic.AddInt64(&w.rpcSeq, 1)
 	ch := make(chan rpcReply, 1)
-	b.rpcMu.Lock()
-	if b.pending == nil {
-		b.pending = make(map[int64]chan rpcReply)
+	w.rpcMu.Lock()
+	if w.pending == nil {
+		w.pending = make(map[int64]chan rpcReply)
 	}
-	b.pending[id] = ch
-	b.rpcMu.Unlock()
+	w.pending[id] = ch
+	w.rpcMu.Unlock()
 
 	data, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
 	if err != nil {
-		b.dropPending(id)
+		w.dropPending(id)
 		return nil, err
 	}
 	wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	b.writeMu.Lock()
-	werr := conn.Write(wctx, websocket.MessageText, data)
-	b.writeMu.Unlock()
+	w.writeMu.Lock()
+	werr := w.conn.Write(wctx, websocket.MessageText, data)
+	w.writeMu.Unlock()
 	if werr != nil {
-		b.dropPending(id)
+		w.dropPending(id)
 		return nil, werr
 	}
 	select {
 	case <-ctx.Done():
-		b.dropPending(id)
+		w.dropPending(id)
 		return nil, ctx.Err()
 	case rep := <-ch:
 		if rep.Error != nil {
@@ -674,25 +840,19 @@ func (b *Bridge) call(ctx context.Context, method string, params any) (json.RawM
 	}
 }
 
-func (b *Bridge) dropPending(id int64) {
-	b.rpcMu.Lock()
-	delete(b.pending, id)
-	b.rpcMu.Unlock()
+func (w *cdpWorker) dropPending(id int64) {
+	w.rpcMu.Lock()
+	delete(w.pending, id)
+	w.rpcMu.Unlock()
 }
 
-// readLoop читает CDP-сообщения: ответы на команды и события Network.
-func (b *Bridge) readLoop(conn *websocket.Conn) {
+// readLoop читает CDP-сообщения воркера: ответы на команды и события Network.
+func (b *Bridge) readLoop(w *cdpWorker) {
+	defer w.dead.Store(true)
 	for {
-		_, data, err := conn.Read(context.Background())
+		_, data, err := w.conn.Read(context.Background())
 		if err != nil {
-			b.running.Store(false)
-			if b.conn == conn {
-				if st := websocket.CloseStatus(err); st != -1 {
-					b.setErr(fmt.Errorf("CDP-соединение закрыто: %v", st))
-				} else {
-					b.setErr(fmt.Errorf("CDP-соединение разорвано: %w", err))
-				}
-			}
+			w.dead.Store(true)
 			return
 		}
 		var env rpcEnvelope
@@ -700,10 +860,10 @@ func (b *Bridge) readLoop(conn *websocket.Conn) {
 			continue
 		}
 		if env.ID != 0 {
-			b.rpcMu.Lock()
-			ch := b.pending[env.ID]
-			delete(b.pending, env.ID)
-			b.rpcMu.Unlock()
+			w.rpcMu.Lock()
+			ch := w.pending[env.ID]
+			delete(w.pending, env.ID)
+			w.rpcMu.Unlock()
 			if ch != nil {
 				select {
 				case ch <- rpcReply{Result: env.Result, Error: env.Error}:
@@ -713,13 +873,13 @@ func (b *Bridge) readLoop(conn *websocket.Conn) {
 			continue
 		}
 		if env.Method != "" {
-			b.onEvent(env.Method, env.Params)
+			w.onEvent(env.Method, env.Params)
 		}
 	}
 }
 
 // onEvent обрабатывает события Network, связанные с GenerateContent.
-func (b *Bridge) onEvent(method string, params json.RawMessage) {
+func (w *cdpWorker) onEvent(method string, params json.RawMessage) {
 	switch method {
 	case "Network.responseReceived":
 		var p struct {
@@ -735,12 +895,12 @@ func (b *Bridge) onEvent(method string, params json.RawMessage) {
 		if !strings.Contains(p.Response.URL, "MakerSuiteService/GenerateContent") {
 			return
 		}
-		b.evMu.Lock()
-		if b.gen == nil {
-			b.gen = make(map[string]int)
+		w.evMu.Lock()
+		if w.gen == nil {
+			w.gen = make(map[string]int)
 		}
-		b.gen[p.RequestID] = p.Response.Status
-		b.evMu.Unlock()
+		w.gen[p.RequestID] = p.Response.Status
+		w.evMu.Unlock()
 	case "Network.loadingFinished":
 		var p struct {
 			RequestID string `json:"requestId"`
@@ -748,11 +908,11 @@ func (b *Bridge) onEvent(method string, params json.RawMessage) {
 		if json.Unmarshal(params, &p) != nil {
 			return
 		}
-		b.evMu.Lock()
-		status, ok := b.gen[p.RequestID]
-		b.evMu.Unlock()
+		w.evMu.Lock()
+		status, ok := w.gen[p.RequestID]
+		w.evMu.Unlock()
 		if ok {
-			go b.collectGenerateBody(p.RequestID, status)
+			go w.collectGenerateBody(p.RequestID, status)
 		}
 	case "Network.loadingFailed":
 		var p struct {
@@ -762,26 +922,26 @@ func (b *Bridge) onEvent(method string, params json.RawMessage) {
 		if json.Unmarshal(params, &p) != nil {
 			return
 		}
-		b.evMu.Lock()
-		_, ok := b.gen[p.RequestID]
-		b.evMu.Unlock()
+		w.evMu.Lock()
+		_, ok := w.gen[p.RequestID]
+		w.evMu.Unlock()
 		if ok {
-			b.deliverGen(genEvent{err: fmt.Errorf("AI Studio: сеть браузера: %s", p.ErrorText)})
+			w.deliverGen(genEvent{err: fmt.Errorf("AI Studio: сеть браузера: %s", p.ErrorText)})
 		}
 	}
 }
 
 // collectGenerateBody забирает тело ответа GenerateContent и передаёт
-// результат в текущий ожидающий Chat.
-func (b *Bridge) collectGenerateBody(requestID string, status int) {
+// результат в текущий ожидающий Chat на этой вкладке.
+func (w *cdpWorker) collectGenerateBody(requestID string, status int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	raw, err := b.call(ctx, "Network.getResponseBody", map[string]any{"requestId": requestID})
+	raw, err := w.call(ctx, "Network.getResponseBody", map[string]any{"requestId": requestID})
 	if err != nil {
 		// У стриминговых ответов тело может быть недоступно — для 200 просто
 		// ждём следующий ответ; для ошибочных статусов сообщаем статус.
 		if status != http.StatusOK {
-			b.deliverGen(genEvent{status: status})
+			w.deliverGen(genEvent{status: status})
 		}
 		return
 	}
@@ -800,38 +960,38 @@ func (b *Bridge) collectGenerateBody(requestID string, status int) {
 				msg = msg[:200]
 			}
 		}
-		b.deliverGen(genEvent{status: status, message: msg})
+		w.deliverGen(genEvent{status: status, message: msg})
 		return
 	}
 	txt, perr := ExtractGenerateText([]byte(body.Body))
 	if perr == nil && txt != "" {
-		b.deliverGen(genEvent{status: http.StatusOK, text: txt})
+		w.deliverGen(genEvent{status: http.StatusOK, text: txt})
 	}
 }
 
-func (b *Bridge) deliverGen(ev genEvent) {
-	b.evMu.Lock()
-	w := b.waiter
-	b.evMu.Unlock()
-	if w == nil {
+func (w *cdpWorker) deliverGen(ev genEvent) {
+	w.evMu.Lock()
+	waiter := w.waiter
+	w.evMu.Unlock()
+	if waiter == nil {
 		return
 	}
 	select {
-	case w.ch <- ev:
+	case waiter.ch <- ev:
 	default:
 	}
 }
 
-func (b *Bridge) setWaiter(w *genWaiter) {
-	b.evMu.Lock()
-	b.waiter = w
-	b.evMu.Unlock()
+func (w *cdpWorker) setWaiter(waiter *genWaiter) {
+	w.evMu.Lock()
+	w.waiter = waiter
+	w.evMu.Unlock()
 }
 
-func (b *Bridge) resetGen() {
-	b.evMu.Lock()
-	b.gen = make(map[string]int)
-	b.evMu.Unlock()
+func (w *cdpWorker) resetGen() {
+	w.evMu.Lock()
+	w.gen = make(map[string]int)
+	w.evMu.Unlock()
 }
 
 // ---------- вспомогательное ----------

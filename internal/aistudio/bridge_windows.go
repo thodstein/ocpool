@@ -73,6 +73,14 @@ func killProcessTree(pid int) {
 	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
 }
 
+// signalCloseProcessTree просит Chrome закрыться мягко (WM_CLOSE), без /F.
+func signalCloseProcessTree(pid int) {
+	if pid <= 0 {
+		return
+	}
+	_ = exec.Command("taskkill", "/T", "/PID", strconv.Itoa(pid)).Run()
+}
+
 // killStaleBridge завершает осиротевший Chrome моста, если PID из pid-файла
 // всё ещё принадлежит chrome.exe (защита от переиспользования PID).
 func killStaleBridge(pidFile string) {

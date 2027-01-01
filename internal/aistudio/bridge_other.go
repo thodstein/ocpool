@@ -5,6 +5,7 @@ package aistudio
 import (
 	"os"
 	"os/exec"
+	"syscall"
 )
 
 // FindChrome ищет Chrome/Chromium в стандартных путях POSIX-систем.
@@ -37,6 +38,16 @@ func killProcessTree(pid int) {
 	}
 	if p, err := os.FindProcess(pid); err == nil {
 		_ = p.Kill()
+	}
+}
+
+// signalCloseProcessTree просит Chrome закрыться мягко (SIGTERM).
+func signalCloseProcessTree(pid int) {
+	if pid <= 0 {
+		return
+	}
+	if p, err := os.FindProcess(pid); err == nil {
+		_ = p.Signal(syscall.SIGTERM)
 	}
 }
 

@@ -210,7 +210,7 @@ func (b *Bridge) stopLocked() {
 	}
 	b.workers = nil
 	if b.cmd != nil && b.cmd.Process != nil {
-		killProcessTree(b.cmd.Process.Pid)
+		b.stopChromeLocked(b.cmd)
 		b.cmd = nil
 		_ = os.Remove(b.pidFile())
 	}
@@ -218,6 +218,31 @@ func (b *Bridge) stopLocked() {
 	b.loggedIn.Store(false)
 	b.appliedCookie = ""
 	b.cond.Broadcast()
+}
+
+// stopChromeLocked мягко закрывает Chrome (WM_CLOSE), чтобы он успел сбросить
+// на диск cookies (включая ротацию __Secure-1PSIDTS), и только потом убивает.
+func (b *Bridge) stopChromeLocked(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	pid := cmd.Process.Pid
+	signalCloseProcessTree(pid)
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return
+	case <-time.After(5 * time.Second):
+	}
+	killProcessTree(pid)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
 }
 
 // pidFile — файл с PID браузера моста (для очистки осиротевшего Chrome).

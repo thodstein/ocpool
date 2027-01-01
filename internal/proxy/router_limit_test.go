@@ -78,6 +78,37 @@ func TestParseRPMLimit(t *testing.T) {
 	}
 }
 
+// Выученный RPM-лимит переживает пересоздание Handler (перезапуск OCPool),
+// а сброс источника (ClearSourceCooldowns) очищает и память, и сохранённое значение.
+func TestModelRPMLimitPersistsAcrossHandlers(t *testing.T) {
+	env := newProxyEnv(t, envOpts{})
+	srcID := "src_persist_test"
+	env.handler.setModelRPMLimit(srcID, "gemini-x", 15)
+	if got := env.handler.modelRPMLimit(srcID, "gemini-x"); got != 15 {
+		t.Fatalf("в памяти ожидался лимит 15, got %d", got)
+	}
+
+	newHandler := func() *Handler {
+		return New(Options{
+			Store: env.store, Engine: env.engine, Net: env.handler.net, Hub: env.handler.hub,
+			LocalToken: "local-token", DualAuth: true, StreamIdle: 2 * time.Second,
+		})
+	}
+	// Новый Handler на том же хранилище — как после перезапуска OCPool.
+	if got := newHandler().modelRPMLimit(srcID, "gemini-x"); got != 15 {
+		t.Fatalf("после перезапуска должен загрузиться лимит 15, got %d", got)
+	}
+
+	h2 := newHandler()
+	h2.ClearSourceCooldowns(srcID)
+	if got := h2.modelRPMLimit(srcID, "gemini-x"); got != 0 {
+		t.Fatalf("после сброса лимит должен быть очищен в памяти, got %d", got)
+	}
+	if got := newHandler().modelRPMLimit(srcID, "gemini-x"); got != 0 {
+		t.Fatalf("после сброса сохранённый лимит должен быть удалён, got %d", got)
+	}
+}
+
 func TestReserveModelSlot(t *testing.T) {
 	t0 := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
 

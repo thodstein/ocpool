@@ -65,7 +65,8 @@ type Deps struct {
 	// OnSettingsChanged вызывается после изменения настроек (переприменение к компонентам).
 	OnSettingsChanged func(ctx context.Context)
 	// OnSourceReset вызывается после ручного сброса, изменения или удаления
-	// источника пула-маршрутизатора — сбрасывает in-memory cooldown его моделей.
+	// источника пула-маршрутизатора — сбрасывает in-memory cooldown и выученные
+	// RPM-лимиты его моделей.
 	OnSourceReset func(id string)
 }
 

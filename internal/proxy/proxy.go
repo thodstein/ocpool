@@ -112,6 +112,8 @@ func New(opts Options) *Handler {
 	if h.resolve == nil {
 		h.resolve = h.defaultResolveProxy
 	}
+	// Выученные RPM-лимиты моделей источников переживают перезапуск OCPool.
+	h.loadModelRates()
 	return h
 }
 

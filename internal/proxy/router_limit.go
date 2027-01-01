@@ -2,10 +2,13 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"ocpool/internal/storage"
 )
 
 // Модель-уровневые предохранители пула-маршрутизатора.
@@ -29,7 +32,9 @@ type modelRate struct {
 	times []time.Time
 }
 
-func srcModelKey(srcID, model string) string { return srcID + "\x00" + model }
+// srcModelKey — ключ пары «источник + модель» (sourceID — `src_<hex>`,
+// имя модели не содержит «|», поэтому разделитель однозначен).
+func srcModelKey(srcID, model string) string { return srcID + "|" + model }
 
 // cooldownModelUntil возвращает время окончания активного cooldown пары
 // «источник + модель». ok=false — паузы нет.
@@ -62,33 +67,94 @@ func (h *Handler) clearModelCooldown(srcID, model string) {
 	h.coolMu.Unlock()
 }
 
-// ClearSourceCooldowns сбрасывает cooldown всех моделей источника
-// (ручной reset источника в API).
+// ClearSourceCooldowns сбрасывает cooldown и выученные RPM-лимиты всех
+// моделей источника (ручной reset/изменение/удаление источника в API).
 func (h *Handler) ClearSourceCooldowns(srcID string) {
-	prefix := srcID + "\x00"
+	prefix := srcID + "|"
 	h.coolMu.Lock()
 	for k := range h.modelCool {
 		if strings.HasPrefix(k, prefix) {
 			delete(h.modelCool, k)
 		}
 	}
+	removed := false
+	for k := range h.modelRates {
+		if strings.HasPrefix(k, prefix) {
+			delete(h.modelRates, k)
+			removed = true
+		}
+	}
 	h.coolMu.Unlock()
+	if removed {
+		h.persistModelRates()
+	}
 }
 
-// setModelRPMLimit запоминает RPM-лимит модели, выученный из 429-ответа.
+// setModelRPMLimit запоминает RPM-лимит модели, выученный из 429-ответа,
+// и сохраняет его в настройках (переживает перезапуск OCPool).
 func (h *Handler) setModelRPMLimit(srcID, model string, limit int) {
 	if limit <= 0 {
 		return
 	}
-	h.coolMu.Lock()
-	defer h.coolMu.Unlock()
 	key := srcModelKey(srcID, model)
+	h.coolMu.Lock()
 	r := h.modelRates[key]
+	changed := r == nil || r.limit != limit
 	if r == nil {
 		r = &modelRate{}
 		h.modelRates[key] = r
 	}
 	r.limit = limit
+	h.coolMu.Unlock()
+	if changed {
+		h.persistModelRates()
+	}
+}
+
+// loadModelRates подгружает сохранённые RPM-лимиты моделей (SettingRouterModelRPM).
+func (h *Handler) loadModelRates() {
+	if h.store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	raw, err := h.store.GetSetting(ctx, storage.SettingRouterModelRPM, "")
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return
+	}
+	var saved map[string]int
+	if jerr := json.Unmarshal([]byte(raw), &saved); jerr != nil {
+		return
+	}
+	h.coolMu.Lock()
+	for k, v := range saved {
+		if v > 0 {
+			h.modelRates[k] = &modelRate{limit: v}
+		}
+	}
+	h.coolMu.Unlock()
+}
+
+// persistModelRates сохраняет выученные RPM-лимиты в настройках.
+func (h *Handler) persistModelRates() {
+	if h.store == nil {
+		return
+	}
+	h.coolMu.Lock()
+	saved := make(map[string]int, len(h.modelRates))
+	for k, r := range h.modelRates {
+		if r != nil && r.limit > 0 {
+			saved[k] = r.limit
+		}
+	}
+	h.coolMu.Unlock()
+	raw, err := json.Marshal(saved)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = h.store.SetSetting(ctx, storage.SettingRouterModelRPM, string(raw))
 }
 
 // modelRPMLimit возвращает выученный RPM-лимит пары «источник + модель» (0 — не выучен).

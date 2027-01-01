@@ -31,6 +31,9 @@ const (
 	// Google AI Studio (веб-сессия без API-ключа): cookies шифруются, модели — JSON.
 	SettingAIStudioCookies = "aistudio_cookies_enc"
 	SettingAIStudioModels  = "aistudio_models"
+	// Выученные RPM-лимиты моделей источников пула-маршрутизатора:
+	// JSON-объект «sourceID|model» → запросов в минуту (см. proxy/router_limit.go).
+	SettingRouterModelRPM = "router_model_rpm"
 )
 
 // GetSetting возвращает значение настройки или def, если ключ отсутствует.

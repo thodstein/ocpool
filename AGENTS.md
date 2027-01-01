@@ -97,11 +97,12 @@ OCPool — автономная локальная утилита для Windows
   (модели-уровневый `DecideCooldown`); `401` → `INVALID` всего источника до ручного reset. Из 429-ответа
   Google извлекаются `Please retry in Ns` (точный until вместо дефолтных 60 с) и RPM-лимит
   (`metric: …_requests, limit: N … per minute`) — далее запросы к этой модели разводятся по скользящему
-  окну в минуту (`waitModelSlot`), чтобы не повторять 429. При всех моделях в cooldown — 503 `no_source`
-  с `Retry-After`. Ручной reset/update/delete источника (`api.Deps.OnSourceReset`) сбрасывает in-memory
-  cooldown его моделей. Ключи источников шифруются, в API только маска. WebSocket `/responses` и
-  `/responses/{id}` в router-режиме не поддерживаются (501/404). API: `/api/v1/pools/{id}/sources`,
-  `/api/v1/sources/{id}`, `…/reset`.
+  окну в минуту (`waitModelSlot`), чтобы не повторять 429; выученные лимиты сохраняются в настройке
+  `router_model_rpm` (JSON «sourceID|model» → RPM) и загружаются при старте. При всех моделях в cooldown —
+  503 `no_source` с `Retry-After`. Ручной reset/update/delete источника (`api.Deps.OnSourceReset`)
+  сбрасывает in-memory cooldown и выученные лимиты его моделей. Ключи источников шифруются, в API только
+  маска. WebSocket `/responses` и `/responses/{id}` в router-режиме не поддерживаются (501/404).
+  API: `/api/v1/pools/{id}/sources`, `/api/v1/sources/{id}`, `…/reset`.
 - **Google AI Studio API** (free tier): источник `Google AI Studio API` — обычный OpenAI-совместимый
   источник роутера с `base_url=https://generativelanguage.googleapis.com/v1beta/openai` и ключом из AI Studio
   («Get API key»). Нативный tool-calling: Google требует возвращать `thought_signature` из

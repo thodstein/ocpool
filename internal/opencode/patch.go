@@ -252,7 +252,9 @@ func buildPatched(original string, version int, opts PatchOptions) (string, erro
 				if name == "" {
 					name = m.ID
 				}
-				models[m.ID] = map[string]any{"name": name}
+				// tool_call: true — OpenCode отдаёт локальные инструменты только
+				// моделям с этой возможностью (иначе агенту доступен лишь google:search).
+				models[m.ID] = map[string]any{"name": name, "tool_call": true}
 			}
 			if out, err = sjsonSet(out, base+".models", models); err != nil {
 				return "", err
@@ -280,7 +282,8 @@ func buildPatched(original string, version int, opts PatchOptions) (string, erro
 			if name == "" {
 				name = m.ID
 			}
-			models[m.ID] = map[string]any{"name": name}
+			// tool_call: true — локальные инструменты OpenCode (read/edit/shell/...).
+			models[m.ID] = map[string]any{"name": name, "tool_call": true}
 		}
 		if out, err = sjsonSet(out, base+".models", models); err != nil {
 			return "", err

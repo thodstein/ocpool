@@ -152,6 +152,9 @@ func TestApplyV1Shape(t *testing.T) {
 	if gjson.GetBytes(clean, base+".models.gpt-4o.name").String() != "GPT-4o" {
 		t.Fatal("models V1 не записаны")
 	}
+	if !gjson.GetBytes(clean, base+".models.gpt-4o.tool_call").Bool() {
+		t.Fatal("tool_call: true не выставлен — OpenCode не отдаст локальные инструменты")
+	}
 	if gjson.GetBytes(clean, "provider.opencode-go.name").String() != "Builtin" {
 		t.Fatal("встроенный провайдер повреждён")
 	}

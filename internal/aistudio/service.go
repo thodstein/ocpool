@@ -389,6 +389,7 @@ type chatRequest struct {
 	Model    string        `json:"model"`
 	Messages []ChatMessage `json:"messages"`
 	Stream   bool          `json:"stream"`
+	Tools    []ToolDef     `json:"tools"`
 }
 
 func (s *Service) handleChat(w http.ResponseWriter, r *http.Request) {
@@ -408,7 +409,7 @@ func (s *Service) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "в запросе не указана модель (поле model)", "invalid_request_error")
 		return
 	}
-	prompt := BuildPrompt(req.Messages)
+	prompt := BuildRequestPrompt(req.Messages, req.Tools)
 	if strings.TrimSpace(prompt) == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "пустой список сообщений", "invalid_request_error")
 		return
@@ -420,6 +421,38 @@ func (s *Service) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	created := time.Now().Unix()
 	id := fmt.Sprintf("chatcmpl-aistudio-%d", created)
+
+	// Режим инструментов: модель могла ответить JSON-вызовом(ами).
+	if len(req.Tools) > 0 {
+		if calls, ok := ParseToolCalls(text); ok {
+			oaCalls := make([]map[string]any, 0, len(calls))
+			for _, c := range calls {
+				oaCalls = append(oaCalls, map[string]any{
+					"id":   crypto.RandomID("call_"),
+					"type": "function",
+					"function": map[string]any{
+						"name":      c.Name,
+						"arguments": c.Args,
+					},
+				})
+			}
+			if req.Stream {
+				s.writeToolCallStream(w, id, req.Model, oaCalls, created, prompt, text)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id": id, "object": "chat.completion", "created": created, "model": req.Model,
+				"choices": []map[string]any{{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": nil, "tool_calls": oaCalls},
+					"finish_reason": "tool_calls",
+				}},
+				"usage": estimateUsage(prompt, text),
+			})
+			return
+		}
+	}
+
 	if req.Stream {
 		s.writeChatStream(w, id, req.Model, text, created)
 		return
@@ -482,6 +515,52 @@ func (s *Service) writeChatStream(w http.ResponseWriter, id, model, text string,
 		"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
 		"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
 		"usage":   estimateUsage("", text),
+	})
+	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+// writeToolCallStream отдаёт вызов инструмента(ов) в формате OpenAI
+// stream-чанков: сначала role+tool_calls (id/name), затем аргументы, затем
+// finish_reason=tool_calls и [DONE].
+func (s *Service) writeToolCallStream(w http.ResponseWriter, id, model string, calls []map[string]any, created int64, prompt, text string) {
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	flusher, _ := w.(http.Flusher)
+	emit := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	heads := make([]map[string]any, 0, len(calls))
+	args := make([]map[string]any, 0, len(calls))
+	for i, c := range calls {
+		fn, _ := c["function"].(map[string]any)
+		heads = append(heads, map[string]any{
+			"index": i, "id": c["id"], "type": "function",
+			"function": map[string]any{"name": fn["name"], "arguments": ""},
+		})
+		args = append(args, map[string]any{
+			"index": i, "function": map[string]any{"arguments": fn["arguments"]},
+		})
+	}
+	emit(map[string]any{
+		"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+		"choices": []map[string]any{{"index": 0, "delta": map[string]any{"role": "assistant", "content": nil, "tool_calls": heads}, "finish_reason": nil}},
+	})
+	emit(map[string]any{
+		"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+		"choices": []map[string]any{{"index": 0, "delta": map[string]any{"tool_calls": args}, "finish_reason": nil}},
+	})
+	emit(map[string]any{
+		"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+		"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "tool_calls"}},
+		"usage":   estimateUsage(prompt, text),
 	})
 	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	if flusher != nil {

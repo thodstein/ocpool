@@ -234,7 +234,10 @@ func (b *Bridge) EnsureRunning(ctx context.Context, cookie string) error {
 		return err
 	}
 	defer b.releaseWorker(w)
-	if err := b.ensureReady(ctx, w, cookie); err != nil {
+	rctx, rcancel := context.WithTimeout(ctx, 75*time.Second)
+	err = b.ensureReady(rctx, w, cookie)
+	rcancel()
+	if err != nil {
 		b.setErr(err)
 		return err
 	}
@@ -515,11 +518,17 @@ func (b *Bridge) Chat(ctx context.Context, cookie, model, prompt string) (string
 	}
 	defer b.releaseWorker(w)
 
-	if err := b.ensureReady(ctx, w, cookie); err != nil {
+	rctx, rcancel := context.WithTimeout(ctx, 75*time.Second)
+	err = b.ensureReady(rctx, w, cookie)
+	rcancel()
+	if err != nil {
 		b.setErr(err)
 		return "", err
 	}
-	if err := b.ensureModel(ctx, w, model); err != nil {
+	mctx, mcancel := context.WithTimeout(ctx, 75*time.Second)
+	err = b.ensureModel(mctx, w, model)
+	mcancel()
+	if err != nil {
 		b.setErr(err)
 		return "", err
 	}
@@ -529,7 +538,10 @@ func (b *Bridge) Chat(ctx context.Context, cookie, model, prompt string) (string
 	w.setWaiter(waiter)
 	defer w.setWaiter(nil)
 
-	if err := w.sendPrompt(ctx, prompt); err != nil {
+	sctx, scancel := context.WithTimeout(ctx, 30*time.Second)
+	err = w.sendPrompt(sctx, prompt)
+	scancel()
+	if err != nil {
 		b.setErr(err)
 		return "", err
 	}
@@ -800,7 +812,10 @@ func (w *cdpWorker) eval(ctx context.Context, expr string) (string, error) {
 	return v, nil
 }
 
-// call отправляет CDP-команду вкладке и ждёт ответа.
+// errRPCTimeout — CDP-команда не ответила за отведённое время (вкладка зависла).
+var errRPCTimeout = errors.New("CDP RPC timeout")
+
+// call отправляет CDP-команду вкладке и ждёт ответа (не дольше 20 с).
 func (w *cdpWorker) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	if w.conn == nil {
 		return nil, ErrBridgeDown
@@ -819,19 +834,29 @@ func (w *cdpWorker) call(ctx context.Context, method string, params any) (json.R
 		w.dropPending(id)
 		return nil, err
 	}
-	wctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	wctx, wcancel := context.WithTimeout(cctx, 15*time.Second)
 	w.writeMu.Lock()
 	werr := w.conn.Write(wctx, websocket.MessageText, data)
 	w.writeMu.Unlock()
+	wcancel()
 	if werr != nil {
 		w.dropPending(id)
+		if ctx.Err() == nil {
+			w.dead.Store(true)
+		}
 		return nil, werr
 	}
 	select {
-	case <-ctx.Done():
+	case <-cctx.Done():
 		w.dropPending(id)
-		return nil, ctx.Err()
+		if ctx.Err() == nil {
+			// Вкладка не отвечает — помечаем воркер мёртвым, чтобы пул его заменил.
+			w.dead.Store(true)
+			return nil, errRPCTimeout
+		}
+		return nil, cctx.Err()
 	case rep := <-ch:
 		if rep.Error != nil {
 			return nil, fmt.Errorf("%s: %s", method, rep.Error.Message)

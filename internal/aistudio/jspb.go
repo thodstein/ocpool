@@ -154,7 +154,9 @@ func ParseListModels(body []byte) ([]ModelInfo, error) {
 // ExtractGenerateText достаёт текст ответа модели из jspb-JSON ответа
 // MakerSuiteService/GenerateContent. Ответ — массив массивов, где контент
 // кандидата выглядит как [[части...], "model"], а часть — [null, "текст", ...].
-// Пустые текстовые части (thought-подписи) пропускаются.
+// Части-размышления (thought-флаг в поле 13 → индекс 12) и пустые текстовые
+// части (подписи) пропускаются: в ответ попадает только финальный текст
+// (который модель может разбивать на несколько частей — они склеиваются).
 func ExtractGenerateText(body []byte) (string, error) {
 	var sb strings.Builder
 	err := walkJSON(body, func(arr []any) {
@@ -174,6 +176,9 @@ func ExtractGenerateText(body []byte) (string, error) {
 			if !ok || len(pa) < 2 {
 				continue
 			}
+			if isThoughtPart(pa) {
+				continue
+			}
 			if txt, ok := pa[1].(string); ok && txt != "" {
 				sb.WriteString(txt)
 			}
@@ -183,6 +188,21 @@ func ExtractGenerateText(body []byte) (string, error) {
 		return "", err
 	}
 	return sb.String(), nil
+}
+
+// isThoughtPart определяет, что часть ответа — размышление модели
+// (в jspb-массиве part флаг thought лежит в индексе 12).
+func isThoughtPart(pa []any) bool {
+	if len(pa) <= 12 {
+		return false
+	}
+	if b, ok := pa[12].(bool); ok && b {
+		return true
+	}
+	if n, ok := numToInt(pa[12]); ok && n != 0 {
+		return true
+	}
+	return false
 }
 
 // ExtractRPCError вытаскивает код и сообщение ошибки из jspb-JSON ответа

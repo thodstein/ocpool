@@ -28,6 +28,19 @@ func TestExtractGenerateTextMultipleParts(t *testing.T) {
 	}
 }
 
+func TestExtractGenerateTextSkipsThoughts(t *testing.T) {
+	// Часть-размышление: флаг thought (индекс 12 = 1) — в ответ попасть не должна.
+	thought := `[null,"**Analyzing** internal reasoning",null,null,null,null,null,null,null,null,null,null,1]`
+	body := `[[[[[[` + thought + `,[null,"hel"],[null,"lo"]],"model"]]]]]`
+	got, err := ExtractGenerateText([]byte(body))
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if got != "hello" {
+		t.Fatalf("got %q, want %q (thought-часть не должна попадать в ответ)", got, "hello")
+	}
+}
+
 func TestExtractGenerateTextEmptyAndBroken(t *testing.T) {
 	if got, err := ExtractGenerateText([]byte(`[null,null]`)); err != nil || got != "" {
 		t.Fatalf("пустой ответ: got %q err %v", got, err)
